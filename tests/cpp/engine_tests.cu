@@ -1,8 +1,16 @@
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <random>
 #include <set>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 #include "engine/da_engine.h"
 #include "engine/memory_strategy.h"
@@ -17,23 +25,11 @@ __global__ void ptExchangeKernel(int* replica_map, const FloatT* energies, const
                                  int* attempt_counts = nullptr, int* accept_counts = nullptr);
 __global__ void initRngStates(curandState* states, int num_states, uint64_t seed);
 __global__ void initSpinsKernel(int8_t* spins, int n_spins, int n_replicas, uint64_t seed);
-template <typename FloatT>
-__global__ void computeInitialDeltaEKernel(const int8_t* spins, const FloatT* h, const FloatT* J,
-                                           FloatT* delta_e, int n_spins, int n_replicas);
-template <typename FloatT>
-__global__ void daUpdateDenseKernel(int8_t* spins, FloatT* delta_e, curandState* selection_states,
-                                    const FloatT* h, const FloatT* J, const FloatT* betas,
-                                    FloatT offset_delta, int n_spins, int num_sweeps,
-                                    bool per_replica_schedule, const int* replica_map,
-                                    uint64_t rng_seed, bool use_smr, FloatT* energies,
-                                    unsigned int sweep_offset = 0, FloatT* offsets = nullptr);
 }  // namespace digitalannealer
 
 namespace {
 
-using digitalannealer::computeInitialDeltaEKernel;
-using digitalannealer::daUpdateDenseKernel;
-using digitalannealer::getDenseSharedMemSize;
+using digitalannealer::DenseUpdateParams;
 using digitalannealer::initRngStates;
 using digitalannealer::initSpinsKernel;
 
@@ -61,6 +57,397 @@ __global__ void nextUniformIdx(const curandState* states, float* outputs, int st
 bool has_cuda_device() {
     int count = 0;
     return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
+}
+
+/// Owning device allocation for tests; freed on scope exit, so ASSERT-style
+/// early returns do not leak.
+template <typename T>
+class DeviceBuffer {
+public:
+    explicit DeviceBuffer(size_t count) : count_(count) {
+        if (cudaMalloc(&ptr_, std::max<size_t>(count, 1) * sizeof(T)) != cudaSuccess)
+            ptr_ = nullptr;
+    }
+    ~DeviceBuffer() { cudaFree(ptr_); }
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+
+    T* get() const { return ptr_; }
+    bool ok() const { return ptr_ != nullptr; }
+    cudaError_t upload(const std::vector<T>& host) {
+        return cudaMemcpy(ptr_, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice);
+    }
+    cudaError_t download(std::vector<T>& host) const {
+        host.resize(count_);
+        return cudaMemcpy(host.data(), ptr_, count_ * sizeof(T), cudaMemcpyDeviceToHost);
+    }
+
+private:
+    T* ptr_ = nullptr;
+    size_t count_ = 0;
+};
+
+/// One dense update kernel variant: register-resident with @c reg_k elements
+/// per thread, or the generic kernel when @c reg_k is 0.
+struct DenseVariant {
+    int reg_k;
+    int n_spins;
+    int threads;
+};
+
+/// Every kernel variant @p FloatT dispatches to, at a size that exercises it.
+/// With @p exact_fit the register kernels get n_spins = reg_k × threads (every
+/// slot valid); otherwise three slots stay empty.  The generic kernel gets a
+/// size that is not a multiple of the block.
+template <typename FloatT>
+std::vector<DenseVariant> allDenseVariants(bool exact_fit) {
+    std::vector<DenseVariant> variants;
+    for (int k = 1; k <= digitalannealer::kDenseRegMaxK<FloatT>; k <<= 1)
+        variants.push_back({k, exact_fit ? k * 32 : k * 32 - 3, 32});
+    variants.push_back({0, 100, 32});
+    return variants;
+}
+
+/**
+ * Exact one-sweep outcome distribution of the Digital Annealer parallel trial
+ * for independent acceptance probabilities @p p: entry j < N is
+ * P(flip j) = p_j · E[1 / (1 + X_{−j})], where X_{−j} (the number of other
+ * accepted spins) is Poisson-binomial; entry N is P(no flip) = Π (1 − p_i).
+ */
+std::vector<double> exactParallelTrialOutcome(const std::vector<double>& p) {
+    const int n = static_cast<int>(p.size());
+    std::vector<double> out(n + 1, 0.0);
+    std::vector<double> dist(n + 1);
+    for (int j = 0; j < n; ++j) {
+        std::fill(dist.begin(), dist.end(), 0.0);
+        dist[0] = 1.0;
+        int support = 0;
+        for (int i = 0; i < n; ++i) {
+            if (i == j)
+                continue;
+            ++support;
+            for (int c = support; c > 0; --c)
+                dist[c] = dist[c] * (1.0 - p[i]) + dist[c - 1] * p[i];
+            dist[0] *= 1.0 - p[i];
+        }
+        double inv_mean = 0.0;
+        for (int c = 0; c <= support; ++c)
+            inv_mean += dist[c] / (c + 1);
+        out[j] = p[j] * inv_mean;
+    }
+    out[n] = 1.0;
+    for (double pi : p)
+        out[n] *= 1.0 - pi;
+    return out;
+}
+
+/**
+ * Chi-square statistic of @p observed against @p expected probabilities over
+ * @p total trials.  Bins expecting fewer than 5 counts are pooled into one.
+ * Returns {statistic, degrees of freedom}.
+ */
+std::pair<double, int> chiSquare(const std::vector<long long>& observed,
+                                 const std::vector<double>& expected, long long total) {
+    double chi2 = 0.0;
+    int bins = 0;
+    double pooled_expected = 0.0;
+    long long pooled_observed = 0;
+    for (size_t b = 0; b < expected.size(); ++b) {
+        const double e = expected[b] * static_cast<double>(total);
+        if (e < 5.0) {
+            pooled_expected += e;
+            pooled_observed += observed[b];
+            continue;
+        }
+        chi2 += (observed[b] - e) * (observed[b] - e) / e;
+        ++bins;
+    }
+    if (pooled_expected >= 5.0) {
+        chi2 += (pooled_observed - pooled_expected) * (pooled_observed - pooled_expected) /
+                pooled_expected;
+        ++bins;
+    } else {
+        // Too rare to test individually; these outcomes must stay rare.
+        chi2 += (pooled_observed > 5 + 10 * pooled_expected) ? 1e9 : 0.0;
+    }
+    return {chi2, bins - 1};
+}
+
+/// Upper 1e-6 quantile of the chi-square distribution (Wilson–Hilferty).
+double chiSquareCritical(int df) {
+    constexpr double kZ = 4.7534;  // standard normal 1 − 1e-6 quantile
+    const double a = 2.0 / (9.0 * df);
+    const double c = 1.0 - a + kZ * std::sqrt(a);
+    return df * c * c * c;
+}
+
+/// Host ΔE_i = 2 s_i (h_i + Σ_{j≠i} J_ij s_j) in double precision.
+template <typename FloatT>
+std::vector<double> hostDeltaE(const std::vector<FloatT>& h, const std::vector<FloatT>& J,
+                               const int8_t* s, int n) {
+    std::vector<double> de(n);
+    for (int i = 0; i < n; ++i) {
+        double field = h[i];
+        for (int j = 0; j < n; ++j) {
+            if (j != i)
+                field += static_cast<double>(J[static_cast<size_t>(i) * n + j]) * s[j];
+        }
+        de[i] = -2.0 * s[i] * field;
+    }
+    return de;
+}
+
+/// Host dimod energy Σ_i h_i s_i + Σ_{i<j} J_ij s_i s_j in double precision.
+template <typename FloatT>
+double hostEnergy(const std::vector<FloatT>& h, const std::vector<FloatT>& J, const int8_t* s,
+                  int n) {
+    double e = 0.0;
+    for (int i = 0; i < n; ++i) {
+        e += static_cast<double>(h[i]) * s[i];
+        for (int j = i + 1; j < n; ++j)
+            e += static_cast<double>(J[static_cast<size_t>(i) * n + j]) * s[i] * s[j];
+    }
+    return e;
+}
+
+/**
+ * One sweep from a fixed state on many replicas; the outcome histogram must
+ * match the exact parallel-trial distribution, and offsets and energies must
+ * follow the flip/no-flip rule.  sweep_offset = 5 is not a multiple of the
+ * Philox values per block, so the first sweep starts mid-block.
+ */
+template <typename FloatT>
+void checkOneSweepTransition(const DenseVariant& v, uint64_t seed) {
+    const int n = v.n_spins;
+    constexpr int M = 200000;
+    std::mt19937 gen(static_cast<uint32_t>(seed));
+    std::uniform_real_distribution<double> field_dist(0.0, 1.2);
+    std::uniform_real_distribution<double> coupling_dist(-0.02, 0.02);
+
+    std::vector<int8_t> s0(n);
+    std::vector<FloatT> h(n), J(static_cast<size_t>(n) * n, FloatT(0));
+    for (int i = 0; i < n; ++i) {
+        s0[i] = (i % 3 == 1) ? -1 : 1;
+        h[i] = static_cast<FloatT>(-s0[i] * field_dist(gen));  // mostly uphill moves
+    }
+    for (int i = 0; i < n; ++i) {
+        for (int j = i + 1; j < n; ++j) {
+            const auto c = static_cast<FloatT>(coupling_dist(gen));
+            J[static_cast<size_t>(i) * n + j] = c;
+            J[static_cast<size_t>(j) * n + i] = c;
+        }
+    }
+    const FloatT beta = FloatT(1.5);
+    const FloatT e_off = FloatT(0.4);
+    const FloatT offset_delta = FloatT(0.25);
+
+    const std::vector<double> dE = hostDeltaE(h, J, s0.data(), n);
+    const double e0 = hostEnergy(h, J, s0.data(), n);
+    std::vector<double> p_acc(n);
+    int intermediate = 0;
+    for (int i = 0; i < n; ++i) {
+        p_acc[i] = std::min(1.0, std::exp(-static_cast<double>(beta) * (dE[i] - e_off)));
+        intermediate += (p_acc[i] > 0.05 && p_acc[i] < 0.95) ? 1 : 0;
+    }
+    ASSERT_GE(intermediate, std::min(n, 8)) << "acceptance probabilities should be non-trivial";
+    const std::vector<double> expected = exactParallelTrialOutcome(p_acc);
+    double expected_sum = 0.0;
+    for (double e : expected)
+        expected_sum += e;
+    ASSERT_NEAR(expected_sum, 1.0, 1e-9);
+
+    std::vector<int8_t> spins_host(static_cast<size_t>(M) * n);
+    for (int r = 0; r < M; ++r)
+        std::copy(s0.begin(), s0.end(), spins_host.begin() + static_cast<size_t>(r) * n);
+
+    DeviceBuffer<int8_t> d_spins(spins_host.size());
+    DeviceBuffer<FloatT> d_delta_e(spins_host.size()), d_h(n), d_J(J.size()), d_betas(1);
+    DeviceBuffer<FloatT> d_offsets(M), d_energies(M);
+    ASSERT_TRUE(d_spins.ok() && d_delta_e.ok() && d_h.ok() && d_J.ok() && d_betas.ok() &&
+                d_offsets.ok() && d_energies.ok());
+    ASSERT_EQ(cudaSuccess, d_spins.upload(spins_host));
+    ASSERT_EQ(cudaSuccess, d_h.upload(h));
+    ASSERT_EQ(cudaSuccess, d_J.upload(J));
+    ASSERT_EQ(cudaSuccess, d_betas.upload(std::vector<FloatT>{beta}));
+    ASSERT_EQ(cudaSuccess, d_offsets.upload(std::vector<FloatT>(M, e_off)));
+    ASSERT_EQ(cudaSuccess, d_energies.upload(std::vector<FloatT>(M, static_cast<FloatT>(e0))));
+    digitalannealer::launchInitialDeltaE<FloatT>(d_spins.get(), d_h.get(), d_J.get(),
+                                                 d_delta_e.get(), n, M, nullptr);
+
+    DenseUpdateParams<FloatT> update;
+    update.spins = d_spins.get();
+    update.delta_e = d_delta_e.get();
+    update.J = d_J.get();
+    update.betas = d_betas.get();
+    update.offset_delta = offset_delta;
+    update.n_spins = n;
+    update.num_sweeps = 1;
+    update.rng_seed = seed;
+    update.energies = d_energies.get();
+    update.sweep_offset = 5;
+    update.offsets = d_offsets.get();
+    digitalannealer::launchDenseUpdate<FloatT>(update, M, v.threads, v.reg_k, nullptr);
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+
+    std::vector<int8_t> spins_out;
+    std::vector<FloatT> offsets_out, energies_out;
+    ASSERT_EQ(cudaSuccess, d_spins.download(spins_out));
+    ASSERT_EQ(cudaSuccess, d_offsets.download(offsets_out));
+    ASSERT_EQ(cudaSuccess, d_energies.download(energies_out));
+
+    const double energy_tol = (std::is_same_v<FloatT, float> ? 1e-4 : 1e-9) * (1.0 + std::abs(e0));
+    std::vector<long long> observed(n + 1, 0);
+    for (int r = 0; r < M; ++r) {
+        const int8_t* out = spins_out.data() + static_cast<size_t>(r) * n;
+        int flipped = -1;
+        int n_flipped = 0;
+        for (int i = 0; i < n; ++i) {
+            if (out[i] != s0[i]) {
+                flipped = i;
+                ++n_flipped;
+            }
+        }
+        ASSERT_LE(n_flipped, 1) << "A sweep flips at most one spin (replica " << r << ")";
+        if (flipped < 0) {
+            ++observed[n];
+            ASSERT_EQ(offsets_out[r], e_off + offset_delta) << "replica " << r;
+            ASSERT_EQ(energies_out[r], static_cast<FloatT>(e0)) << "replica " << r;
+        } else {
+            ++observed[flipped];
+            ASSERT_EQ(offsets_out[r], FloatT(0)) << "replica " << r;
+            ASSERT_NEAR(energies_out[r], e0 + dE[flipped], energy_tol) << "replica " << r;
+        }
+    }
+
+    const auto [chi2, df] = chiSquare(observed, expected, M);
+    ASSERT_GT(df, 0);
+    EXPECT_LT(chi2, chiSquareCritical(df))
+        << "Outcome histogram deviates from the exact transition probabilities (df=" << df << ")";
+}
+
+/**
+ * Runs the same sweeps once as a single launch and once split PT-style into
+ * rounds of uneven length (carrying sweep_offset, offsets and energies), with
+ * a non-identity replica map and per-temperature schedules.  The results must
+ * be bit-identical, which covers the double-buffered shared state across
+ * sweeps and the sweep-major draw cache across launch boundaries.  The final
+ * ΔE and energies must also match a recomputation from the final spins.
+ */
+template <typename FloatT>
+void checkSplitLaunchConsistency(const DenseVariant& v, uint64_t seed) {
+    const int n = v.n_spins;
+    constexpr int R = 6;
+    const int replica_map[R] = {3, 0, 5, 1, 4, 2};
+    const std::vector<int> rounds = {5, 3, 8, 1, 11, 9, 2};
+    int total_sweeps = 0;
+    for (int len : rounds)
+        total_sweeps += len;
+
+    std::mt19937 gen(static_cast<uint32_t>(seed));
+    std::normal_distribution<double> normal(0.0, 1.0);
+    std::vector<FloatT> h(n), J(static_cast<size_t>(n) * n, FloatT(0));
+    for (int i = 0; i < n; ++i)
+        h[i] = static_cast<FloatT>(0.5 * normal(gen));
+    for (int i = 0; i < n; ++i) {
+        for (int j = i + 1; j < n; ++j) {
+            const auto c = static_cast<FloatT>(normal(gen) / std::sqrt(static_cast<double>(n)));
+            J[static_cast<size_t>(i) * n + j] = c;
+            J[static_cast<size_t>(j) * n + i] = c;
+        }
+    }
+    auto schedule = [&](int sweeps) {
+        std::vector<FloatT> betas(static_cast<size_t>(R) * sweeps);
+        for (int t = 0; t < R; ++t) {
+            std::fill_n(betas.begin() + static_cast<size_t>(t) * sweeps, sweeps,
+                        static_cast<FloatT>(0.3 + 0.5 * t));
+        }
+        return betas;
+    };
+
+    DeviceBuffer<int8_t> d_spins(static_cast<size_t>(R) * n);
+    DeviceBuffer<FloatT> d_delta_e(static_cast<size_t>(R) * n), d_h(n), d_J(J.size());
+    DeviceBuffer<FloatT> d_betas(static_cast<size_t>(R) * total_sweeps), d_energies(R),
+        d_offsets(R);
+    DeviceBuffer<int> d_map(R);
+    ASSERT_TRUE(d_spins.ok() && d_delta_e.ok() && d_h.ok() && d_J.ok() && d_betas.ok() &&
+                d_energies.ok() && d_offsets.ok() && d_map.ok());
+    ASSERT_EQ(cudaSuccess, d_h.upload(h));
+    ASSERT_EQ(cudaSuccess, d_J.upload(J));
+    ASSERT_EQ(cudaSuccess, d_map.upload(std::vector<int>(replica_map, replica_map + R)));
+
+    std::vector<int8_t> initial_spins;
+    struct Result {
+        std::vector<int8_t> spins;
+        std::vector<FloatT> delta_e, energies, offsets;
+    };
+    auto run = [&](const std::vector<int>& lengths, Result& out) {
+        initSpinsKernel<<<R, 32>>>(d_spins.get(), n, R, seed);
+        ASSERT_EQ(cudaSuccess, d_spins.download(initial_spins));
+        digitalannealer::launchInitialDeltaE<FloatT>(d_spins.get(), d_h.get(), d_J.get(),
+                                                     d_delta_e.get(), n, R, nullptr);
+        digitalannealer::launchDenseEnergy<FloatT>(d_spins.get(), d_h.get(), d_J.get(),
+                                                   d_energies.get(), n, R, nullptr);
+        ASSERT_EQ(cudaSuccess, d_offsets.upload(std::vector<FloatT>(R, FloatT(0))));
+        unsigned int done = 0;
+        for (int len : lengths) {
+            ASSERT_EQ(cudaSuccess, d_betas.upload(schedule(len)));
+            DenseUpdateParams<FloatT> update;
+            update.spins = d_spins.get();
+            update.delta_e = d_delta_e.get();
+            update.J = d_J.get();
+            update.betas = d_betas.get();
+            update.offset_delta = FloatT(0.2);
+            update.n_spins = n;
+            update.num_sweeps = len;
+            update.per_replica_schedule = true;
+            update.replica_map = d_map.get();
+            update.rng_seed = seed;
+            update.energies = d_energies.get();
+            update.sweep_offset = done;
+            update.offsets = d_offsets.get();
+            digitalannealer::launchDenseUpdate<FloatT>(update, R, v.threads, v.reg_k, nullptr);
+            done += static_cast<unsigned int>(len);
+        }
+        ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+        ASSERT_EQ(cudaSuccess, d_spins.download(out.spins));
+        ASSERT_EQ(cudaSuccess, d_delta_e.download(out.delta_e));
+        ASSERT_EQ(cudaSuccess, d_energies.download(out.energies));
+        ASSERT_EQ(cudaSuccess, d_offsets.download(out.offsets));
+    };
+
+    Result whole, split;
+    run({total_sweeps}, whole);
+    if (::testing::Test::HasFatalFailure())
+        return;
+    run(rounds, split);
+    if (::testing::Test::HasFatalFailure())
+        return;
+
+    EXPECT_EQ(whole.spins, split.spins);
+    EXPECT_EQ(whole.delta_e, split.delta_e);
+    EXPECT_EQ(whole.energies, split.energies);
+    EXPECT_EQ(whole.offsets, split.offsets);
+    EXPECT_NE(whole.spins, initial_spins) << "the run should flip some spins";
+
+    const double tol = std::is_same_v<FloatT, float> ? 1e-3 : 1e-9;
+    for (int r = 0; r < R; ++r) {
+        const int8_t* s = whole.spins.data() + static_cast<size_t>(r) * n;
+        const std::vector<double> de = hostDeltaE(h, J, s, n);
+        for (int i = 0; i < n; ++i) {
+            ASSERT_NEAR(whole.delta_e[static_cast<size_t>(r) * n + i], de[i],
+                        tol * (1.0 + std::abs(de[i])))
+                << "replica " << r << " spin " << i;
+        }
+        const double e = hostEnergy(h, J, s, n);
+        EXPECT_NEAR(whole.energies[r], e, tol * (1.0 + std::abs(e))) << "replica " << r;
+    }
+}
+
+template <typename FloatT>
+std::string variantName(const DenseVariant& v) {
+    return std::string(std::is_same_v<FloatT, float> ? "float" : "double") +
+           (v.reg_k > 0 ? " reg_k=" + std::to_string(v.reg_k) : std::string(" generic")) +
+           " N=" + std::to_string(v.n_spins);
 }
 
 }  // namespace
@@ -138,25 +525,23 @@ TEST(DAEngineTest, SparseVRAMEstimateExceedsAvailableForLargeProblem) {
     EXPECT_GT(required, free_mem);
 }
 
-TEST(DAEngineTest, CandidateSelectionUsesIndependentRngState) {
+TEST(DAEngineTest, DenseUpdateIsDeterministicForSameSeed) {
     if (!has_cuda_device()) {
         GTEST_SKIP() << "CUDA device not available";
     }
 
-    // With Philox, acceptance thresholds are stateless (derived from seed + counters),
-    // so the selection RNG (curandState) is architecturally independent.
-    // This test verifies deterministic behaviour: same seed → same final spins.
+    // Acceptance draws and candidate selection are both stateless Philox
+    // streams, so re-running the same launches with the same seed must give
+    // identical spins.  Covers the register-resident (reg_k=1) and generic
+    // (reg_k=0) update kernels.
     constexpr int n_spins = 4;
     constexpr int n_replicas = 1;
     constexpr int num_sweeps = 10;
     constexpr uint64_t seed = 1234;
-    constexpr uint64_t selection_seed = seed ^ digitalannealer::kSelectionSeedSalt;
 
-    curandState* d_selection_rng = nullptr;
     int8_t* d_spins = nullptr;
     float *d_delta_e = nullptr, *d_h = nullptr, *d_J = nullptr, *d_betas = nullptr;
 
-    ASSERT_EQ(cudaSuccess, cudaMalloc(&d_selection_rng, n_replicas * sizeof(curandState)));
     ASSERT_EQ(cudaSuccess, cudaMalloc(&d_spins, n_replicas * n_spins * sizeof(int8_t)));
     ASSERT_EQ(cudaSuccess, cudaMalloc(&d_delta_e, n_replicas * n_spins * sizeof(float)));
     ASSERT_EQ(cudaSuccess, cudaMalloc(&d_h, n_spins * sizeof(float)));
@@ -164,7 +549,7 @@ TEST(DAEngineTest, CandidateSelectionUsesIndependentRngState) {
               cudaMalloc(&d_J, static_cast<size_t>(n_spins) * n_spins * sizeof(float)));
     ASSERT_EQ(cudaSuccess, cudaMalloc(&d_betas, num_sweeps * sizeof(float)));
 
-    // Zero fields, identity-like J, uniform betas
+    // Zero fields and couplings, uniform betas
     ASSERT_EQ(cudaSuccess, cudaMemset(d_h, 0, n_spins * sizeof(float)));
     ASSERT_EQ(cudaSuccess,
               cudaMemset(d_J, 0, static_cast<size_t>(n_spins) * n_spins * sizeof(float)));
@@ -172,61 +557,265 @@ TEST(DAEngineTest, CandidateSelectionUsesIndependentRngState) {
     ASSERT_EQ(cudaSuccess, cudaMemcpy(d_betas, betas_host.data(), num_sweeps * sizeof(float),
                                       cudaMemcpyHostToDevice));
 
-    // --- Run 1 ---
-    initRngStates<<<1, n_replicas>>>(d_selection_rng, n_replicas, selection_seed);
-    initSpinsKernel<<<n_replicas, n_spins>>>(d_spins, n_spins, n_replicas, seed);
-    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+    DenseUpdateParams<float> update;
+    update.spins = d_spins;
+    update.delta_e = d_delta_e;
+    update.J = d_J;
+    update.betas = d_betas;
+    update.n_spins = n_spins;
+    update.num_sweeps = num_sweeps;
+    update.rng_seed = seed;
 
-    computeInitialDeltaEKernel<float>
-        <<<n_replicas, n_spins>>>(d_spins, d_h, d_J, d_delta_e, n_spins, n_replicas);
-    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
-
-    // Use warp-aligned block size (32) for dense kernel's warp-shuffle prefix sum.
-    // The kernel's i += blockDim.x loop covers all spins even when blockDim > n_spins.
-    const int threads_per_block = 32;
-    size_t shared_mem_size =
-        getDenseSharedMemSize<float>(n_spins, /*use_smr=*/false, threads_per_block);
-    daUpdateDenseKernel<float><<<n_replicas, threads_per_block, shared_mem_size>>>(
-        d_spins, d_delta_e, d_selection_rng, d_h, d_J, d_betas,
-        /*offset_delta=*/0.0f, n_spins, num_sweeps, /*per_replica_schedule=*/false,
-        /*replica_map=*/nullptr, seed, /*use_smr=*/false, /*energies=*/nullptr,
-        /*sweep_offset=*/0, /*offsets=*/nullptr);
-    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
-
-    int8_t spins_run1[n_spins] = {};
-    ASSERT_EQ(cudaSuccess,
-              cudaMemcpy(spins_run1, d_spins, n_spins * sizeof(int8_t), cudaMemcpyDeviceToHost));
-
-    // --- Run 2 (same seed — must produce identical result) ---
-    initRngStates<<<1, n_replicas>>>(d_selection_rng, n_replicas, selection_seed);
-    initSpinsKernel<<<n_replicas, n_spins>>>(d_spins, n_spins, n_replicas, seed);
-    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
-
-    computeInitialDeltaEKernel<float>
-        <<<n_replicas, n_spins>>>(d_spins, d_h, d_J, d_delta_e, n_spins, n_replicas);
-    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
-
-    daUpdateDenseKernel<float><<<n_replicas, threads_per_block, shared_mem_size>>>(
-        d_spins, d_delta_e, d_selection_rng, d_h, d_J, d_betas,
-        /*offset_delta=*/0.0f, n_spins, num_sweeps, /*per_replica_schedule=*/false,
-        /*replica_map=*/nullptr, seed, /*use_smr=*/false, /*energies=*/nullptr,
-        /*sweep_offset=*/0, /*offsets=*/nullptr);
-    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
-
-    int8_t spins_run2[n_spins] = {};
-    ASSERT_EQ(cudaSuccess,
-              cudaMemcpy(spins_run2, d_spins, n_spins * sizeof(int8_t), cudaMemcpyDeviceToHost));
-
-    for (int i = 0; i < n_spins; ++i) {
-        EXPECT_EQ(spins_run1[i], spins_run2[i]) << "Determinism violation at spin " << i;
+    for (int reg_k : {1, 0}) {
+        int8_t spins_runs[2][n_spins] = {};
+        for (auto& spins_run : spins_runs) {
+            initSpinsKernel<<<n_replicas, 32>>>(d_spins, n_spins, n_replicas, seed);
+            digitalannealer::launchInitialDeltaE<float>(d_spins, d_h, d_J, d_delta_e, n_spins,
+                                                        n_replicas, nullptr);
+            digitalannealer::launchDenseUpdate<float>(update, n_replicas, /*threads=*/32, reg_k,
+                                                      nullptr);
+            ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+            ASSERT_EQ(cudaSuccess, cudaMemcpy(spins_run, d_spins, n_spins * sizeof(int8_t),
+                                              cudaMemcpyDeviceToHost));
+        }
+        for (int i = 0; i < n_spins; ++i) {
+            EXPECT_EQ(spins_runs[0][i], spins_runs[1][i])
+                << "Determinism violation at spin " << i << " (reg_k=" << reg_k << ")";
+        }
     }
 
-    cudaFree(d_selection_rng);
     cudaFree(d_spins);
     cudaFree(d_delta_e);
     cudaFree(d_h);
     cudaFree(d_J);
     cudaFree(d_betas);
+}
+
+TEST(DAEngineTest, DenseUpdateMatchesParallelTrialTransitionProbabilities) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device not available";
+    }
+
+    // One sweep of the Digital Annealer (Aramon et al. 2019) from a fixed state:
+    // spin i is accepted with p_i = min(1, exp(-beta (dE_i - E_off))), then one
+    // accepted spin is flipped uniformly at random.  Exact probabilities:
+    //   P(no flip) = prod_i (1 - p_i)
+    //   P(flip j)  = sum_{A contains j} P(A) / |A|
+    // Many replicas start from the same state with independent Philox streams;
+    // their outcome histogram is compared to the exact distribution.
+    constexpr int N = 5;
+    constexpr int M = 200000;
+    const float h[N] = {0.3f, -0.2f, 0.5f, 0.1f, -0.4f};
+    float J[N * N] = {};
+    const float upper[N][N] = {{0.0f, 0.4f, -0.3f, 0.2f, 0.1f},
+                               {0.0f, 0.0f, 0.25f, -0.15f, 0.3f},
+                               {0.0f, 0.0f, 0.0f, 0.35f, -0.2f},
+                               {0.0f, 0.0f, 0.0f, 0.0f, 0.15f},
+                               {0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+    for (int i = 0; i < N; ++i) {
+        for (int j = i + 1; j < N; ++j) {
+            J[i * N + j] = upper[i][j];
+            J[j * N + i] = upper[i][j];
+        }
+    }
+    // A local minimum (every ΔE_i > 0), so "no flip" has non-zero probability.
+    const int8_t s0[N] = {1, -1, 1, -1, 1};
+    const float beta = 1.2f;
+    const float e_off = 0.3f;
+    const float offset_delta = 0.25f;
+
+    // Host-side ΔE, energy and exact outcome distribution
+    double dE[N];
+    double e0 = 0.0;
+    for (int i = 0; i < N; ++i) {
+        double field = h[i];
+        for (int j = 0; j < N; ++j) {
+            if (j != i)
+                field += static_cast<double>(J[i * N + j]) * s0[j];
+        }
+        dE[i] = -2.0 * s0[i] * field;
+        e0 += h[i] * s0[i];
+        for (int j = i + 1; j < N; ++j)
+            e0 += static_cast<double>(J[i * N + j]) * s0[i] * s0[j];
+    }
+    double p_acc[N];
+    int intermediate = 0;
+    for (int i = 0; i < N; ++i) {
+        p_acc[i] = std::min(1.0, std::exp(-static_cast<double>(beta) * (dE[i] - e_off)));
+        if (p_acc[i] > 0.05 && p_acc[i] < 0.95)
+            ++intermediate;
+    }
+    ASSERT_GE(intermediate, 2) << "Test problem should have non-trivial acceptance probabilities";
+    double expected[N + 1] = {};  // [0..N-1] flip j, [N] no flip
+    for (int mask = 0; mask < (1 << N); ++mask) {
+        double p_set = 1.0;
+        int size = 0;
+        for (int i = 0; i < N; ++i) {
+            const bool in = (mask >> i) & 1;
+            p_set *= in ? p_acc[i] : (1.0 - p_acc[i]);
+            size += in ? 1 : 0;
+        }
+        if (size == 0) {
+            expected[N] += p_set;
+            continue;
+        }
+        for (int i = 0; i < N; ++i) {
+            if ((mask >> i) & 1)
+                expected[i] += p_set / size;
+        }
+    }
+
+    std::vector<int8_t> spins_host(static_cast<size_t>(M) * N);
+    for (int r = 0; r < M; ++r)
+        std::copy(s0, s0 + N, spins_host.begin() + static_cast<size_t>(r) * N);
+    const std::vector<float> offsets_host(M, e_off);
+    const std::vector<float> energies_host(M, static_cast<float>(e0));
+
+    int8_t* d_spins = nullptr;
+    float *d_delta_e = nullptr, *d_h = nullptr, *d_J = nullptr, *d_betas = nullptr;
+    float *d_offsets = nullptr, *d_energies = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&d_spins, spins_host.size()));
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&d_delta_e, spins_host.size() * sizeof(float)));
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&d_h, N * sizeof(float)));
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&d_J, N * N * sizeof(float)));
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&d_betas, sizeof(float)));
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&d_offsets, M * sizeof(float)));
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&d_energies, M * sizeof(float)));
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(d_h, h, N * sizeof(float), cudaMemcpyHostToDevice));
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(d_J, J, N * N * sizeof(float), cudaMemcpyHostToDevice));
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(d_betas, &beta, sizeof(float), cudaMemcpyHostToDevice));
+
+    DenseUpdateParams<float> update;
+    update.spins = d_spins;
+    update.delta_e = d_delta_e;
+    update.J = d_J;
+    update.betas = d_betas;
+    update.offset_delta = offset_delta;
+    update.n_spins = N;
+    update.num_sweeps = 1;
+    update.rng_seed = 20240607;
+    update.energies = d_energies;
+    update.offsets = d_offsets;
+
+    for (int reg_k : {1, 0}) {
+        SCOPED_TRACE(reg_k == 0 ? "generic kernel" : "register-resident kernel");
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(d_spins, spins_host.data(), spins_host.size(),
+                                          cudaMemcpyHostToDevice));
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(d_offsets, offsets_host.data(), M * sizeof(float),
+                                          cudaMemcpyHostToDevice));
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(d_energies, energies_host.data(), M * sizeof(float),
+                                          cudaMemcpyHostToDevice));
+        digitalannealer::launchInitialDeltaE<float>(d_spins, d_h, d_J, d_delta_e, N, M, nullptr);
+        digitalannealer::launchDenseUpdate<float>(update, M, /*threads=*/32, reg_k, nullptr);
+        ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+
+        std::vector<int8_t> spins_out(spins_host.size());
+        std::vector<float> offsets_out(M), energies_out(M);
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpy(spins_out.data(), d_spins, spins_out.size(), cudaMemcpyDeviceToHost));
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(offsets_out.data(), d_offsets, M * sizeof(float),
+                                          cudaMemcpyDeviceToHost));
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(energies_out.data(), d_energies, M * sizeof(float),
+                                          cudaMemcpyDeviceToHost));
+
+        long long observed[N + 1] = {};
+        for (int r = 0; r < M; ++r) {
+            int flipped = -1;
+            int n_flipped = 0;
+            for (int i = 0; i < N; ++i) {
+                if (spins_out[static_cast<size_t>(r) * N + i] != s0[i]) {
+                    flipped = i;
+                    ++n_flipped;
+                }
+            }
+            ASSERT_LE(n_flipped, 1) << "A sweep flips at most one spin (replica " << r << ")";
+            if (flipped < 0) {
+                ++observed[N];
+                ASSERT_FLOAT_EQ(offsets_out[r], e_off + offset_delta) << "replica " << r;
+                ASSERT_FLOAT_EQ(energies_out[r], static_cast<float>(e0)) << "replica " << r;
+            } else {
+                ++observed[flipped];
+                ASSERT_FLOAT_EQ(offsets_out[r], 0.0f) << "replica " << r;
+                ASSERT_NEAR(energies_out[r], e0 + dE[flipped], 1e-5) << "replica " << r;
+            }
+        }
+
+        double chi2 = 0.0;
+        for (int b = 0; b <= N; ++b) {
+            const double exp_count = expected[b] * M;
+            ASSERT_GT(exp_count, 5.0) << "bin " << b << " too small for a chi-square test";
+            chi2 += (observed[b] - exp_count) * (observed[b] - exp_count) / exp_count;
+        }
+        // df = N = 5; the 1e-4 upper quantile is about 25.7.
+        EXPECT_LT(chi2, 25.7) << "Outcome histogram deviates from the exact transition "
+                                 "probabilities";
+    }
+
+    cudaFree(d_spins);
+    cudaFree(d_delta_e);
+    cudaFree(d_h);
+    cudaFree(d_J);
+    cudaFree(d_betas);
+    cudaFree(d_offsets);
+    cudaFree(d_energies);
+}
+
+TEST(DAEngineTest, EveryDenseKernelVariantMatchesTransitionProbabilities) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device not available";
+    }
+    // Covers prefetched and fused draws, sweep-major and spin-major caches,
+    // every K at exact fit (all register slots valid) and the generic kernel.
+    uint64_t seed = 7001;
+    for (const DenseVariant& v : allDenseVariants<float>(/*exact_fit=*/true)) {
+        SCOPED_TRACE(variantName<float>(v));
+        checkOneSweepTransition<float>(v, seed++);
+    }
+    for (const DenseVariant& v : allDenseVariants<double>(/*exact_fit=*/true)) {
+        SCOPED_TRACE(variantName<double>(v));
+        checkOneSweepTransition<double>(v, seed++);
+    }
+}
+
+TEST(DAEngineTest, SplitDenseLaunchesMatchSingleLaunch) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device not available";
+    }
+    uint64_t seed = 9001;
+    for (bool exact_fit : {false, true}) {
+        for (const DenseVariant& v : allDenseVariants<float>(exact_fit)) {
+            SCOPED_TRACE(variantName<float>(v));
+            checkSplitLaunchConsistency<float>(v, seed++);
+        }
+        for (const DenseVariant& v : allDenseVariants<double>(exact_fit)) {
+            SCOPED_TRACE(variantName<double>(v));
+            checkSplitLaunchConsistency<double>(v, seed++);
+        }
+    }
+}
+
+TEST(DAEngineTest, DenseUpdateLauncherRejectsInvalidLaunchShapes) {
+    // Validation happens before any launch, so no device buffers are needed.
+    DenseUpdateParams<float> update;
+    update.n_spins = 100;
+    using digitalannealer::launchDenseUpdate;
+    EXPECT_THROW(launchDenseUpdate<float>(update, 1, /*threads=*/48, 4, nullptr),
+                 std::invalid_argument);
+    EXPECT_THROW(launchDenseUpdate<float>(update, 1, /*threads=*/0, 0, nullptr),
+                 std::invalid_argument);
+    EXPECT_THROW(launchDenseUpdate<float>(update, 1, /*threads=*/2048, 0, nullptr),
+                 std::invalid_argument);
+    // 2 × 32 = 64 < 100 spins: the register kernel would leave spins untouched.
+    EXPECT_THROW(launchDenseUpdate<float>(update, 1, /*threads=*/32, 2, nullptr),
+                 std::invalid_argument);
+    EXPECT_THROW(launchDenseUpdate<float>(update, 1, /*threads=*/64, 3, nullptr),
+                 std::invalid_argument);
+
+    DenseUpdateParams<double> update_d;
+    update_d.n_spins = 100;
+    // double has no K=16 instantiation.
+    EXPECT_THROW(launchDenseUpdate<double>(update_d, 1, /*threads=*/32, 16, nullptr),
+                 std::invalid_argument);
 }
 
 TEST(SeedConstantsTest, ResolveSeedReturnsSeedForNonNegative) {

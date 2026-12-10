@@ -5,8 +5,8 @@
  * Provides a compile-time/runtime decision point for selecting:
  * - Pool vs individual cudaMalloc
  * - Philox stateless RNG vs curandState
- * - Shared Memory Resident (SMR) mode for dense kernels
- * - Shared memory sizing
+ * - Dense-kernel launch shape (register-resident K and block size)
+ * - Sparse shared-memory (SMR) sizing
  *
  * The MemoryConfig is computed once before kernel launch and threaded through
  * to the engine's allocation and kernel-launch paths.
@@ -17,10 +17,12 @@
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "../utils/cuda_check.cuh"
 #include "../utils/cuda_helpers.cuh"
@@ -41,11 +43,11 @@ constexpr double kVramSafetyMargin = 0.9;
 
 /// Conservative pool sub-allocation counts used for alignment-overhead estimates.
 /// Keep these synchronized with engine allocation sites.
-constexpr size_t kDenseDAAllocCount = 8;
+constexpr size_t kDenseDAAllocCount = 7;
 constexpr size_t kSparseDAAllocCount = 10;
-constexpr size_t kDensePTAllocCount = 12;
+constexpr size_t kDensePTAllocCount = 11;
 constexpr size_t kSparsePTAllocCount = 14;
-constexpr size_t kDensePTStatsAllocCount = 14;
+constexpr size_t kDensePTStatsAllocCount = 13;
 constexpr size_t kSparsePTStatsAllocCount = 16;
 
 /**
@@ -99,31 +101,12 @@ inline void validateAvailableVram(size_t required_bytes, const char* mode_label)
 }
 
 /**
- * @brief Validate a dense-kernel per-block shared-memory requirement.
- *
- * @throws std::runtime_error if @p shared_mem_bytes exceeds the device limit.
- */
-inline void validateDenseSharedMemory(size_t shared_mem_bytes, size_t smem_per_block) {
-    if (shared_mem_bytes > smem_per_block) {
-        throw std::runtime_error(
-            "Per-block shared memory requirement (" + std::to_string(shared_mem_bytes) +
-            " bytes) exceeds device limit (" + std::to_string(smem_per_block) + " bytes).");
-    }
-}
-
-/**
  * @brief Memory configuration selected based on execution mode and problem size.
  *
  * This struct is populated by selectMemoryStrategy() and consumed by the
  * engine functions to parameterize allocation and kernel launches.
  */
 struct MemoryConfig {
-    /// Use shared-memory-resident path for spins/delta_e in dense kernel.
-    bool use_dense_smr = false;
-
-    /// Total shared memory bytes to request at kernel launch.
-    size_t shared_mem_bytes = 0;
-
     /// Total VRAM bytes needed for Philox-based allocation (no d_rng_states).
     size_t total_pool_bytes = 0;
 };
@@ -135,8 +118,8 @@ struct MemoryConfig {
 /**
  * @brief Compute the total VRAM required for dense DA mode (Philox RNG).
  *
- * Philox eliminates the per-spin curandState array (48 bytes × M × N).
- * Only per-replica selection states remain (for sequential candidate selection).
+ * Philox eliminates every curandState: acceptance draws and candidate
+ * selection are both stateless in the dense kernels.
  */
 template <typename FloatT>
 inline size_t estimateVramDenseDA(int n_spins, int num_reads, int num_sweeps) {
@@ -149,7 +132,6 @@ inline size_t estimateVramDenseDA(int n_spins, int num_reads, int num_sweeps) {
     total += static_cast<size_t>(num_sweeps) * sizeof(FloatT);  // d_betas
     total += M * N * sizeof(int8_t);                            // d_spins
     total += M * N * sizeof(FloatT);                            // d_delta_e
-    total += M * sizeof(curandState);                           // d_selection_rng (kept)
     total += M * sizeof(FloatT);                                // d_energies
     return total;
 }
@@ -169,7 +151,6 @@ inline size_t estimateVramDensePT(int n_spins, int num_replicas, int exchange_in
     total += M * sizeof(FloatT);       // d_betas
     total += M * N * sizeof(int8_t);   // d_spins
     total += M * N * sizeof(FloatT);   // d_delta_e
-    total += M * sizeof(curandState);  // d_selection_rng
     total += M * sizeof(FloatT);       // d_energies
     total += M * sizeof(int);          // d_replica_map
     total += M * sizeof(curandState);  // d_exchange_rng
@@ -225,57 +206,14 @@ inline size_t estimateVramSparsePT(int n_spins, int nnz, int num_replicas, int e
     return total;
 }
 
-// ============================================================================
-// Dense shared-memory sizing
-// ============================================================================
-
-/**
- * @brief Compute shared memory bytes for the dense kernel.
- *
- * Layout (SMR):
- *   shared_spins[N]                + shared_delta_e[N]       (align to 4)
- *   shared_thread_prefix[blockDim] + shared_warp_sums[32]
- *   shared_count + shared_selected + shared_offset + shared_running_energy
- *
- * Layout (non-SMR):
- *   shared_thread_prefix[blockDim] + shared_warp_sums[32]
- *   shared_count + shared_selected + shared_offset + shared_running_energy
- *
- * @param n_spins    Problem size
- * @param use_smr    If true, include spins + delta_e in smem
- * @param block_size Thread block width (must be multiple of 32, default 1024)
- * @return           Required dynamic shared memory in bytes
- */
-template <typename FloatT>
-inline size_t getDenseSharedMemSize(int n_spins, bool use_smr, int block_size = 1024) {
-    const size_t N = static_cast<size_t>(n_spins);
-    size_t smem = 0;
-
-    if (use_smr) {
-        smem += N * sizeof(int8_t);  // shared_spins
-        smem = (smem + alignof(FloatT) - 1) & ~(alignof(FloatT) - 1);
-        smem += N * sizeof(FloatT);  // shared_delta_e
-    }
-
-    // Thread-level prefix sum (both paths): 1 int per thread
-    smem += static_cast<size_t>(block_size) * sizeof(int);  // shared_thread_prefix
-    smem += 32u * sizeof(int);                              // shared_warp_sums
-
-    smem += sizeof(int);     // shared_count
-    smem += sizeof(int);     // shared_selected
-    smem += sizeof(FloatT);  // shared_offset
-    smem += sizeof(FloatT);  // shared_running_energy
-
-    return smem;
-}
-
 /**
  * @brief Dense-kernel launch parameters derived from device limits and problem size.
  */
 struct DenseKernelLaunchConfig {
     int init_threads = 1;
     int update_threads = 32;
-    size_t update_shared_mem_bytes = 0;
+    /// Elements per thread of the register-resident kernel; 0 selects the generic kernel.
+    int reg_k = 0;
 };
 
 /// Align dense update blocks to full warps for warp-shuffle prefix sums.
@@ -284,39 +222,67 @@ inline int alignDenseUpdateThreads(int threads) {
     return warp_aligned > 0 ? warp_aligned : 32;
 }
 
+/// Preferred block size of the register-resident dense kernel.
+constexpr int kDenseRegPreferredThreads = 256;
+
+/// Largest K tried with kDenseRegPreferredThreads-thread blocks before growing to
+/// larger blocks.  Measured on an A800: beyond it, a bigger block with this K is
+/// faster than a 256-thread block with a larger K.
+template <typename FloatT>
+inline constexpr int kDenseRegPreferredMaxK = std::is_same_v<FloatT, double> ? 2 : 4;
+
 /**
- * @brief Build launch parameters shared by dense DA/PT update paths.
+ * @brief Choose elements per thread for the register-resident dense kernel.
  *
- * The dense update kernel requires warp-aligned blocks for its warp-shuffle
- * prefix-sum path, while the init and initial-ΔE kernels can use the natural
- * spin-kernel thread count directly.
+ * Fewer threads per block make the per-sweep barriers and scans cheaper, but
+ * more elements per thread lengthen each thread's serial work.  Measured on an
+ * A800, the fastest choice is:
+ *  1. the smallest K ≤ kDenseRegPreferredMaxK<FloatT> that covers N with at
+ *     most kDenseRegPreferredThreads threads; otherwise
+ *  2. the smallest K ≥ kDenseRegPreferredMaxK<FloatT> (up to
+ *     kDenseRegMaxK<FloatT>) that covers N with @p max_threads threads.
+ *
+ * @return K (a power of two), or 0 when the problem needs the generic kernel.
  */
 template <typename FloatT>
-inline DenseKernelLaunchConfig makeDenseKernelLaunchConfig(const cudaDeviceProp& prop, int n_spins,
-                                                           bool use_dense_smr) {
-    DenseKernelLaunchConfig cfg;
-    cfg.init_threads = choose_threads_for_spin_kernels(prop, n_spins);
-    cfg.update_threads = alignDenseUpdateThreads(cfg.init_threads);
-    cfg.update_shared_mem_bytes =
-        getDenseSharedMemSize<FloatT>(n_spins, use_dense_smr, cfg.update_threads);
-    return cfg;
+inline int selectDenseRegK(int n_spins, int max_threads) {
+    const long long n = n_spins;
+    const int preferred_threads = std::min(kDenseRegPreferredThreads, max_threads);
+    for (int k = 1; k <= kDenseRegPreferredMaxK<FloatT>; k <<= 1) {
+        if (static_cast<long long>(k) * preferred_threads >= n)
+            return k;
+    }
+    for (int k = kDenseRegPreferredMaxK<FloatT>; k <= kDenseRegMaxK<FloatT>; k <<= 1) {
+        if (static_cast<long long>(k) * max_threads >= n)
+            return k;
+    }
+    return 0;
 }
 
 /**
- * @brief Decide whether the dense SMR path can be used for a given problem size.
+ * @brief Build launch parameters shared by dense DA/PT update paths.
  *
- * Returns true when the full SMR shared-memory layout fits in the device's
- * per-block shared-memory limit with some headroom.
- *
- * With the optimised layout (no per-element threshold/prefix arrays), the
- * SMR limit is approximately N ≤ 8700 on devices with 48 KB shared memory
- * (up from ~3700 with the old layout).
+ * Problems that fit kDenseRegMaxK<FloatT> spins per thread use the
+ * register-resident kernel with the smallest warp-aligned block covering N;
+ * larger ones use the generic global-memory kernel.  Both update kernels need
+ * warp-aligned blocks for their warp-shuffle scans.
  */
 template <typename FloatT>
-inline bool canUseDenseSMR(int n_spins, size_t smem_per_block, int block_size = 1024) {
-    const size_t required = getDenseSharedMemSize<FloatT>(n_spins, /*use_smr=*/true, block_size);
-    // Leave 1 KB headroom for compiler-inserted shared variables
-    return required + 1024 <= smem_per_block;
+inline DenseKernelLaunchConfig makeDenseKernelLaunchConfig(const cudaDeviceProp& prop,
+                                                           int n_spins) {
+    DenseKernelLaunchConfig cfg;
+    cfg.init_threads = choose_threads_for_spin_kernels(prop, n_spins);
+    const int max_update_threads = alignDenseUpdateThreads(max_threads_for_1d_block(prop));
+    cfg.reg_k = selectDenseRegK<FloatT>(n_spins, max_update_threads);
+    if (cfg.reg_k > 0) {
+        // Smallest warp-aligned block whose threads cover N with reg_k spins each.
+        const int per_thread_cover = (n_spins + cfg.reg_k - 1) / cfg.reg_k;
+        cfg.update_threads = std::min(max_update_threads, ((per_thread_cover + 31) / 32) * 32);
+        cfg.update_threads = std::max(cfg.update_threads, 32);
+    } else {
+        cfg.update_threads = alignDenseUpdateThreads(cfg.init_threads);
+    }
+    return cfg;
 }
 
 /**
@@ -342,23 +308,19 @@ inline size_t validateSparseSharedMemory(int n_spins, size_t smem_per_block,
 /**
  * @brief Select the memory strategy for dense DA (single-temperature) mode.
  *
- * Determines whether the Shared Memory Resident (SMR) path can be used,
- * computes the required dynamic shared-memory bytes, and estimates total
- * VRAM consumption for a dense Digital Annealer run.
+ * Estimates total VRAM consumption for a dense Digital Annealer run.  The
+ * dense kernels use only static shared memory, so no shared-memory sizing is
+ * needed.
  *
  * @tparam FloatT      float or double
  * @param n_spins      Number of spin variables.
  * @param num_reads    Number of independent runs (parallel replicas).
  * @param num_sweeps   Number of annealing sweeps. Affects d_betas size.
- * @param smem_per_block Device shared-memory limit per block in bytes.
  * @return Populated MemoryConfig for the DA engine.
  */
 template <typename FloatT>
-inline MemoryConfig selectDenseDAStrategy(int n_spins, int num_reads, int num_sweeps,
-                                          size_t smem_per_block) {
+inline MemoryConfig selectDenseDAStrategy(int n_spins, int num_reads, int num_sweeps) {
     MemoryConfig cfg;
-    cfg.use_dense_smr = canUseDenseSMR<FloatT>(n_spins, smem_per_block);
-    cfg.shared_mem_bytes = getDenseSharedMemSize<FloatT>(n_spins, cfg.use_dense_smr);
     cfg.total_pool_bytes = estimateVramDenseDA<FloatT>(n_spins, num_reads, num_sweeps);
     return cfg;
 }
@@ -366,24 +328,18 @@ inline MemoryConfig selectDenseDAStrategy(int n_spins, int num_reads, int num_sw
 /**
  * @brief Select the memory strategy for dense PT mode.
  *
- * Determines whether the Shared Memory Resident (SMR) path can be used,
- * computes the required dynamic shared-memory bytes, and estimates total
- * VRAM consumption for a dense Parallel Tempering run.
+ * Estimates total VRAM consumption for a dense Parallel Tempering run.
  *
  * @tparam FloatT       float or double
  * @param n_spins       Number of spin variables.
  * @param num_replicas  Number of temperature replicas.
  * @param exchange_interval Sweeps between replica exchange attempts.
  *                       Affects d_pt_schedule allocation size.
- * @param smem_per_block Device shared-memory limit per block in bytes.
  * @return Populated MemoryConfig for the PT engine.
  */
 template <typename FloatT>
-inline MemoryConfig selectDensePTStrategy(int n_spins, int num_replicas, int exchange_interval,
-                                          size_t smem_per_block) {
+inline MemoryConfig selectDensePTStrategy(int n_spins, int num_replicas, int exchange_interval) {
     MemoryConfig cfg;
-    cfg.use_dense_smr = canUseDenseSMR<FloatT>(n_spins, smem_per_block);
-    cfg.shared_mem_bytes = getDenseSharedMemSize<FloatT>(n_spins, cfg.use_dense_smr);
     cfg.total_pool_bytes = estimateVramDensePT<FloatT>(n_spins, num_replicas, exchange_interval);
     return cfg;
 }

@@ -1,57 +1,219 @@
 /**
  * @file da_update_dense.cu
- * @brief Dense mode Digital Annealer update kernel (optimised)
+ * @brief Dense mode Digital Annealer kernels and their host-side launchers.
  *
- * Optimisations over the original implementation:
+ * Each sweep is one parallel trial of the Digital Annealer (Aramon et al. 2019):
+ * every spin i is accepted independently when ΔE_i − E_off ≤ −ln(u_i)/β,
+ * one accepted spin is chosen uniformly at random and flipped, and the dynamic
+ * offset E_off resets to 0 on a flip or grows by offset_delta otherwise.
  *
- * 1. **Philox stateless RNG** – eliminates the per-spin curandState array
- *    (48 bytes × M × N in global memory, read/written every sweep).
- *    Random numbers are generated on-the-fly from (seed, replica, spin, sweep).
+ * Two update kernels implement that transition:
  *
- * 2. **Shared Memory Resident (SMR) path** – when the problem fits in smem
- *    (N ≤ ~8 K on A100/A800), spins and delta_E live entirely in shared memory
- *    during the sweep loop, eliminating global memory traffic.  Falls back
- *    to the original global-memory path for larger N.
+ * 1. **daUpdateDenseRegKernel<FloatT, K>** (N ≤ K_max × blockDim): every thread
+ *    owns K spins (i = tid + k·blockDim) and keeps their ΔE, signs, the offset and
+ *    the running energy in registers.  An accepted sweep costs two block barriers
+ *    (scan, selection broadcast) and a rejected sweep one; there is no serial
+ *    section.  The owning thread picks its candidate from an acceptance bitmask,
+ *    and the next sweep's random numbers are generated while the selected J row
+ *    is in flight.
  *
- * 3. **Warp-shuffle thread-level prefix sum + Philox replay** – replaces the
- *    O(N)-element Hillis-Steele scan (which caused massive register spill via
- *    pf_tmp[] arrays) with a O(blockDim)-element prefix sum using warp shuffle
- *    intrinsics (zero local memory, only 2 __syncthreads).  Thread 0 replays
- *    Philox for at most ceil(N/blockDim) elements to pinpoint the selected spin.
+ * 2. **daUpdateDenseKernel<FloatT>** (larger N): spins and ΔE live in global
+ *    memory.  It shares the single-barrier scan and stateless selection; only
+ *    the owning thread replays its own acceptance draws to locate the
+ *    candidate.  (A shared-memory-resident layout would need ≥ 5 bytes per spin,
+ *    far above the 48 KB per-block limit at the sizes that reach this kernel.)
  *
- * 4. **Micro-optimisations** – `__ldg()` for read-only J access,
- *    `__restrict__` pointer hints, `__launch_bounds__`, FMA usage.
+ * Randomness is stateless Philox4x32-10 (see rng.cuh): acceptance draws are
+ * addressed by (sweep, element group, thread, replica) with one block serving
+ * 4 floats or 2 doubles, and the candidate index by (sweep, replica) in a
+ * separate tag, so the two streams never overlap and no RNG state is stored.
  */
 
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 
 #include "../utils/cuda_check.cuh"
+#include "../utils/kernel_forward_decl.cuh"
 #include "../utils/rng.cuh"
 
 namespace digitalannealer {
 
+namespace {
+
+constexpr unsigned kFullWarpMask = 0xFFFFFFFFu;
+
+/// Threads per block for the warp-per-row initial ΔE kernel.
+constexpr int kInitialDeltaEThreads = 256;
+
+/// Target block count used to size the replica dimension of the initial ΔE grid.
+constexpr int kInitialDeltaETargetBlocks = 4096;
+
+/// Sum @p value across a full warp; every lane receives the total.
+template <typename FloatT>
+__device__ __forceinline__ FloatT warpReduceSum(FloatT value) {
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        value += __shfl_xor_sync(kFullWarpMask, value, d);
+    }
+    return value;
+}
+
+/// Inclusive warp scan of @p value using shuffles.
+__device__ __forceinline__ int warpInclusiveScan(int value, int lane) {
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int up = __shfl_up_sync(kFullWarpMask, value, d);
+        if (lane >= d)
+            value += up;
+    }
+    return value;
+}
+
+struct BlockScanResult {
+    int exclusive;  ///< Candidates owned by lower thread indices.
+    int total;      ///< Candidates in the whole block.
+};
+
+/**
+ * @brief Block-wide exclusive scan of one int per thread with a single barrier.
+ *
+ * Lane 31 of each warp publishes its warp total to @p warp_totals; after the
+ * barrier every warp scans those (at most 32) totals itself instead of
+ * waiting on a second barrier.  @p warp_totals must not be rewritten until
+ * every warp has read it: callers alternate between two buffers by sweep
+ * parity.  Requires blockDim.x to be a multiple of 32 and at most 1024.
+ */
+__device__ __forceinline__ BlockScanResult blockExclusiveScan(int value, int* warp_totals) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int num_warps = static_cast<int>(blockDim.x) >> 5;
+
+    const int inclusive = warpInclusiveScan(value, lane);
+    if (lane == 31)
+        warp_totals[warp] = inclusive;
+    __syncthreads();
+
+    int scanned = (lane < num_warps) ? warp_totals[lane] : 0;
+    scanned = warpInclusiveScan(scanned, lane);
+    const int total = __shfl_sync(kFullWarpMask, scanned, 31);
+    const int lower_warps = __shfl_sync(kFullWarpMask, scanned, (warp + 31) & 31);
+    const int warp_base = (warp > 0) ? lower_warps : 0;
+    return {warp_base + inclusive - value, total};
+}
+
+/// Clamp a non-positive inverse temperature to a tiny positive value.
+template <typename FloatT>
+__device__ __forceinline__ FloatT inverseOf(FloatT beta) {
+    if (beta <= static_cast<FloatT>(0))
+        beta = static_cast<FloatT>(1.0e-10);
+    return static_cast<FloatT>(1) / beta;
+}
+
+/// Philox block that serves element k of a thread (group k / values-per-block).
+__device__ __forceinline__ uint4 acceptanceBlock(uint64_t seed, unsigned int sweep, int group,
+                                                 int tid, int physical) {
+    return philox4_block(
+        seed, sweep,
+        static_cast<unsigned int>(PhiloxTag::DenseAcceptance) | static_cast<unsigned int>(group),
+        static_cast<unsigned int>(tid), static_cast<unsigned int>(physical));
+}
+
+/// 32-bit word that picks the flipped candidate of a sweep.
+__device__ __forceinline__ unsigned int selectionWord(uint64_t seed, unsigned int sweep,
+                                                      int physical) {
+    return philox4_block(seed, sweep, static_cast<unsigned int>(PhiloxTag::DenseSelection), 0u,
+                         static_cast<unsigned int>(physical))
+        .x;
+}
+
+/// Fill @p neg_log[k] = −ln(u_k) for the K elements owned by this thread.
+template <typename FloatT, int K>
+__device__ __forceinline__ void fillAcceptanceDraws(FloatT (&neg_log)[K], uint64_t seed,
+                                                    unsigned int sweep, int tid, int physical) {
+    constexpr int kPerBlock = kPhiloxValuesPerBlock<FloatT>;
+#pragma unroll
+    for (int g = 0; g < (K + kPerBlock - 1) / kPerBlock; ++g) {
+        const uint4 block = acceptanceBlock(seed, sweep, g, tid, physical);
+#pragma unroll
+        for (int j = 0; j < kPerBlock; ++j) {
+            if (g * kPerBlock + j < K)
+                neg_log[g * kPerBlock + j] = philox_neg_log<FloatT>(block, j);
+        }
+    }
+}
+
+/**
+ * @brief Acceptance draws −ln(u) for the K elements owned by one thread.
+ *
+ * A Philox block yields P uniform values (P = 4 for float, 2 for double).
+ * - Spin-major (K ≥ P): block {sweep, DenseAcceptance | g, tid, replica}
+ *   serves elements g·P … g·P+P−1 of one sweep.
+ * - Sweep-major (K < P): block {sweep / P, DenseAcceptanceSweepMajor | k, tid,
+ *   replica} serves element k for P consecutive sweeps and is cached, so a
+ *   block is still evaluated only once per P values.
+ */
+template <typename FloatT, int K>
+struct AcceptanceDraws {
+    static constexpr int kPerBlock = kPhiloxValuesPerBlock<FloatT>;
+    static constexpr bool kSweepMajor = K < kPerBlock;
+
+    uint4 cached[kSweepMajor ? K : 1];
+
+    /// Fill neg_log for @p sweep; @p fresh forces regeneration of cached blocks.
+    __device__ __forceinline__ void prepare(FloatT (&neg_log)[K], uint64_t seed, unsigned int sweep,
+                                            bool fresh, int tid, int physical) {
+        if constexpr (kSweepMajor) {
+            const int component = static_cast<int>(sweep % kPerBlock);
+            if (fresh || component == 0) {
+#pragma unroll
+                for (int k = 0; k < K; ++k) {
+                    cached[k] = philox4_block(
+                        seed, sweep / kPerBlock,
+                        static_cast<unsigned int>(PhiloxTag::DenseAcceptanceSweepMajor) |
+                            static_cast<unsigned int>(k),
+                        static_cast<unsigned int>(tid), static_cast<unsigned int>(physical));
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < K; ++k)
+                neg_log[k] = philox_neg_log<FloatT>(cached[k], component);
+        } else {
+            fillAcceptanceDraws<FloatT, K>(neg_log, seed, sweep, tid, physical);
+        }
+    }
+};
+
+/// ΔE_i −= 4 s_i s_sel J_{sel,i} for owned element k (skipped for the flipped spin).
+template <typename FloatT>
+__device__ __forceinline__ void applyCouplingUpdate(FloatT& de, FloatT j_val, uint32_t negative,
+                                                    int k, FloatT new_s_sel, bool apply) {
+    if (apply) {
+        const FloatT s_i =
+            ((negative >> k) & 1u) ? static_cast<FloatT>(-1) : static_cast<FloatT>(1);
+        de -= static_cast<FloatT>(4) * s_i * new_s_sel * j_val;
+    }
+}
+
+}  // namespace
+
 // ============================================================================
-// Initialisation kernels (unchanged API, kept for backward compat)
+// Initialisation kernels
 // ============================================================================
 
 /**
- * @brief Initialize cuRAND states for per-replica selection/exchange RNG.
+ * @brief Initialize cuRAND states for per-replica exchange/selection RNG.
  *
  * Each thread initializes one curandState with the given @p seed and its
- * global thread index as the sequence offset.  Only used for the small
- * per-replica selection RNG (num_reads or num_replicas states); per-spin
- * RNG states are no longer needed because Philox is stateless.
+ * global thread index as the sequence offset.  Used by the PT exchange and the
+ * sparse kernels; the dense update kernels are stateless.
  *
  * Grid/Block: caller-determined; must collectively cover [0, n_states).
- *
- * @param states    Device array of curandState to initialize [n_states].
- * @param n_states  Number of states to initialize.
- * @param seed      64-bit base seed; each state's stream is selected by its
- *                  global thread index used as the cuRAND sequence number.
  */
 __global__ void initRngStates(curandState* states, int n_states, uint64_t seed) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -72,7 +234,7 @@ __global__ void initSpinsKernel(int8_t* __restrict__ spins, int n_spins, int n_r
     if (replica >= n_replicas)
         return;
 
-    int8_t* my_spins = spins + replica * n_spins;
+    int8_t* my_spins = spins + static_cast<size_t>(replica) * n_spins;
 
     for (int i = threadIdx.x; i < n_spins; i += blockDim.x) {
         float r = philox_uniform<float>(seed, replica, i, 0, PhiloxDomain::Initialization);
@@ -81,448 +243,521 @@ __global__ void initSpinsKernel(int8_t* __restrict__ spins, int n_spins, int n_r
 }
 
 /**
- * @brief Compute initial delta_E for all spins (dense mode)
+ * @brief Compute initial ΔE for all spins and replicas (dense mode).
  *
- * dimod convention: E = Σ h_i s_i + Σ_{i<j} J_ij s_i s_j
- * delta_E_i = −2 s_i (h_i + Σ_{j≠i} J_ij s_j)
+ * dimod convention: E = Σ h_i s_i + Σ_{i<j} J_ij s_i s_j, so
+ * ΔE_i = −2 s_i (h_i + Σ_{j≠i} J_ij s_j).
+ *
+ * One warp per row i reads J[i][·] contiguously (coalesced) and reduces with
+ * shuffles; it loops over replicas blockIdx.y, blockIdx.y + gridDim.y, … so the
+ * row is reused from cache.  No reduction crosses blocks, so results are
+ * deterministic.
+ *
+ * Grid:  (ceil(N / warps_per_block), replica_stride)
+ * Block: multiple of 32 threads.
  */
 template <typename FloatT>
-__global__ void computeInitialDeltaEKernel(const int8_t* __restrict__ spins,
-                                           const FloatT* __restrict__ h,
-                                           const FloatT* __restrict__ J,
-                                           FloatT* __restrict__ delta_e, int n_spins,
-                                           int n_replicas) {
-    int replica = blockIdx.x;
-    if (replica >= n_replicas)
-        return;
-
-    const int8_t* my_spins = spins + replica * n_spins;
-    FloatT* my_delta_e = delta_e + replica * n_spins;
-
-    for (int i = threadIdx.x; i < n_spins; i += blockDim.x) {
-        FloatT local_field = h[i];
-        const size_t row_offset = static_cast<size_t>(i) * static_cast<size_t>(n_spins);
-        for (int j = 0; j < n_spins; j++) {
-            if (j != i) {
-                local_field += __ldg(&J[row_offset + static_cast<size_t>(j)]) *
-                               static_cast<FloatT>(my_spins[j]);
-            }
-        }
-        my_delta_e[i] = static_cast<FloatT>(-2.0) * static_cast<FloatT>(my_spins[i]) * local_field;
-    }
-}
-
-// ============================================================================
-// Helper: block-wide inclusive prefix sum via warp shuffle
-// ============================================================================
-
-/**
- * @brief Block-wide inclusive prefix sum — 1 element per thread, zero spill.
- *
- * Uses __shfl_up_sync for intra-warp scan and a small shared-memory buffer
- * (32 ints) for inter-warp propagation.  Only 2 __syncthreads barriers,
- * no register-pressure arrays, no local memory spill.
- *
- * @param val               The value this thread contributes.
- * @param shared_warp_sums  Shared buffer of at least (blockDim.x / 32) ints.
- * @return                  Inclusive prefix sum for this thread's position.
- *
- * Requires: blockDim.x is a multiple of 32.
- */
-__device__ __forceinline__ int blockPrefixSumShuffle(int val, int* shared_warp_sums) {
-    const unsigned FULL = 0xFFFFFFFFu;
+__launch_bounds__(kInitialDeltaEThreads) __global__
+    void computeInitialDeltaEKernel(const int8_t* __restrict__ spins, const FloatT* __restrict__ h,
+                                    const FloatT* __restrict__ J, FloatT* __restrict__ delta_e,
+                                    int n_spins, int n_replicas) {
     const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int num_warps = static_cast<int>(blockDim.x) >> 5;
+    const int warps_per_block = static_cast<int>(blockDim.x) >> 5;
+    const int i = blockIdx.x * warps_per_block + (threadIdx.x >> 5);
+    if (i >= n_spins)
+        return;  // whole warp exits together
 
-// Phase 1: intra-warp inclusive scan (5 shuffle steps for warp_size=32)
-#pragma unroll
-    for (int d = 1; d < 32; d <<= 1) {
-        int tmp = __shfl_up_sync(FULL, val, d);
-        if (lane >= d)
-            val += tmp;
-    }
-
-    // Phase 2: last lane of each warp stores its warp total
-    if (lane == 31)
-        shared_warp_sums[warp] = val;
-    __syncthreads();
-
-    // Phase 3: warp 0 scans the warp-total array (≤ 32 elements)
-    if (warp == 0) {
-        int ws = (lane < num_warps) ? shared_warp_sums[lane] : 0;
-#pragma unroll
-        for (int d = 1; d < 32; d <<= 1) {
-            int tmp = __shfl_up_sync(FULL, ws, d);
-            if (lane >= d)
-                ws += tmp;
+    const FloatT* row = J + static_cast<size_t>(i) * static_cast<size_t>(n_spins);
+    const FloatT h_i = h[i];
+    for (int r = blockIdx.y; r < n_replicas; r += gridDim.y) {
+        const int8_t* my_spins = spins + static_cast<size_t>(r) * n_spins;
+        FloatT field = static_cast<FloatT>(0);
+        for (int j = lane; j < n_spins; j += 32) {
+            if (j != i)
+                field += __ldg(&row[j]) * static_cast<FloatT>(my_spins[j]);
         }
-        if (lane < num_warps)
-            shared_warp_sums[lane] = ws;
-    }
-    __syncthreads();
-
-    // Phase 4: add previous warp's cumulative total
-    if (warp > 0)
-        val += shared_warp_sums[warp - 1];
-
-    return val;
-}
-
-// ============================================================================
-// Main dense update kernel — optimised
-// ============================================================================
-
-/**
- * @brief Main DA update kernel — dense mode, fully optimised.
- *
- * Implements the Parallel Trial Scheme with Metropolis-Hastings acceptance.
- *
- * Key design points:
- * - Philox stateless RNG (no d_rng_states parameter)
- * - SMR path when use_smr=true: spins/delta_E in shared memory
- * - Warp-shuffle thread-level prefix sum for candidate selection
- *   (1 element per thread, zero local-memory spill, 2 __syncthreads)
- * - Thread 0 Philox replay to pinpoint the exact candidate
- *   (at most ceil(N/blockDim) iterations — typically 1-8)
- * - __ldg() for read-only J matrix access
- * - __restrict__ hints on all pointer parameters
- *
- * Grid:  (n_replicas, 1, 1)    — one block per replica
- * Block: (n_threads, 1, 1)     — threads loop over spins; must be multiple of 32
- *
- * Shared memory layout (SMR mode, use_smr=true):
- *   shared_spins          [n_spins × int8_t]        (aligned to 4)
- *   shared_delta_e        [n_spins × float]
- *   shared_thread_prefix  [blockDim.x × int]
- *   shared_warp_sums      [32 × int]
- *   shared_count          [1 × int]
- *   shared_selected       [1 × int]
- *   shared_offset         [1 × float]
- *
- * Shared memory layout (non-SMR mode, use_smr=false):
- *   shared_thread_prefix  [blockDim.x × int]
- *   shared_warp_sums      [32 × int]
- *   shared_count          [1 × int]
- *   shared_selected       [1 × int]
- *   shared_offset         [1 × float]
- *   shared_running_energy [1 × float]   (incremental energy tracker for PT)
- */
-template <typename FloatT>
-__launch_bounds__(1024, 2) __global__ void daUpdateDenseKernel(
-    int8_t* __restrict__ spins, FloatT* __restrict__ delta_e,
-    curandState* selection_rng,  // [n_replicas] per-replica selection RNG
-    const FloatT* __restrict__ h, const FloatT* __restrict__ J, const FloatT* __restrict__ betas,
-    FloatT offset_delta, int n_spins, int num_sweeps, bool per_replica_schedule,
-    const int* __restrict__ replica_map,
-    uint64_t rng_seed,              // base seed for Philox RNG
-    bool use_smr,                   // whether shared-memory-resident path is active
-    FloatT* __restrict__ energies,  // [n_replicas] running energy (nullptr to skip)
-    unsigned int sweep_offset,      // global sweep index offset for Philox RNG continuity
-    FloatT* __restrict__ offsets    // [n_replicas] persistent dynamic offset (nullptr to reset)
-) {
-    extern __shared__ char shared_mem[];
-
-    const int temp_idx = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int bdim = static_cast<int>(blockDim.x);
-
-    const int physical = (replica_map != nullptr) ? replica_map[temp_idx] : temp_idx;
-
-    // ---- Parse shared memory layout ----
-    int8_t* shared_spins = nullptr;
-    FloatT* shared_delta_e = nullptr;
-    int* shared_thread_prefix;
-    int* shared_warp_sums;
-    int* shared_count;
-    int* shared_selected;
-    FloatT* shared_offset;
-    FloatT* shared_running_energy;
-
-    {
-        size_t off = 0;
-        if (use_smr) {
-            shared_spins = reinterpret_cast<int8_t*>(shared_mem + off);
-            off += static_cast<size_t>(n_spins) * sizeof(int8_t);
-            off = (off + alignof(FloatT) - 1) & ~(alignof(FloatT) - 1);
-            shared_delta_e = reinterpret_cast<FloatT*>(shared_mem + off);
-            off += static_cast<size_t>(n_spins) * sizeof(FloatT);
+        field = warpReduceSum(field);
+        if (lane == 0) {
+            delta_e[static_cast<size_t>(r) * n_spins + i] =
+                static_cast<FloatT>(-2.0) * static_cast<FloatT>(my_spins[i]) * (h_i + field);
         }
-        shared_thread_prefix = reinterpret_cast<int*>(shared_mem + off);
-        off += static_cast<size_t>(bdim) * sizeof(int);
-        shared_warp_sums = reinterpret_cast<int*>(shared_mem + off);
-        off += 32u * sizeof(int);
-        shared_count = reinterpret_cast<int*>(shared_mem + off);
-        off += sizeof(int);
-        shared_selected = reinterpret_cast<int*>(shared_mem + off);
-        off += sizeof(int);
-        shared_offset = reinterpret_cast<FloatT*>(shared_mem + off);
-        off += sizeof(FloatT);
-        shared_running_energy = reinterpret_cast<FloatT*>(shared_mem + off);
-    }
-
-    // ---- Global memory pointers ----
-    int8_t* g_spins = spins + static_cast<size_t>(physical) * n_spins;
-    FloatT* g_delta_e = delta_e + static_cast<size_t>(physical) * n_spins;
-    curandState* my_selection_rng = selection_rng + physical;
-
-    const FloatT* my_betas = per_replica_schedule ? (betas + temp_idx * num_sweeps) : betas;
-
-    // ---- Initialize working pointers (shared or global) ----
-    int8_t* s_spins;
-    FloatT* s_delta_e;
-
-    if (use_smr) {
-        for (int i = tid; i < n_spins; i += bdim) {
-            shared_spins[i] = g_spins[i];
-            shared_delta_e[i] = g_delta_e[i];
-        }
-        s_spins = shared_spins;
-        s_delta_e = shared_delta_e;
-    } else {
-        s_spins = g_spins;
-        s_delta_e = g_delta_e;
-    }
-
-    if (tid == 0) {
-        *shared_offset = (offsets != nullptr) ? offsets[physical] : static_cast<FloatT>(0);
-        *shared_running_energy =
-            (energies != nullptr) ? energies[physical] : static_cast<FloatT>(0);
-    }
-    __syncthreads();
-
-    // =================================================================
-    // Main annealing loop
-    // =================================================================
-    for (int sweep = 0; sweep < num_sweeps; sweep++) {
-        FloatT beta = my_betas[sweep];
-        if (beta <= static_cast<FloatT>(0))
-            beta = static_cast<FloatT>(1.0e-10);
-        const FloatT inv_beta = static_cast<FloatT>(1) / beta;
-        const FloatT offset = *shared_offset;
-
-        // ----------------------------------------------------------
-        // Pass 1: Count candidates per thread
-        // ----------------------------------------------------------
-        if (tid == 0)
-            *shared_count = 0;
-        __syncthreads();
-
-        const unsigned int global_sweep = sweep_offset + static_cast<unsigned int>(sweep);
-        int my_count = 0;
-        for (int i = tid; i < n_spins; i += bdim) {
-            FloatT eff_de = s_delta_e[i] - offset;
-            FloatT r = philox_uniform<FloatT>(rng_seed, physical, i, global_sweep);
-            FloatT thr;
-            if constexpr (std::is_same_v<FloatT, double>) {
-                thr = -log(static_cast<double>(r)) * inv_beta;
-            } else {
-                thr = -__logf(r) * inv_beta;
-            }
-            if (eff_de <= thr)
-                my_count++;
-        }
-        atomicAdd(shared_count, my_count);
-        __syncthreads();
-
-        const int total_candidates = *shared_count;
-        int selected = -1;
-
-        if (total_candidates > 0) {
-            // ----------------------------------------------------------
-            // Pass 2: Thread-level prefix sum  (warp shuffle, 2 syncs)
-            //         + binary search to find owning thread
-            //         + Philox replay to pinpoint exact spin
-            // ----------------------------------------------------------
-            int prefix = blockPrefixSumShuffle(my_count, shared_warp_sums);
-            shared_thread_prefix[tid] = prefix;
-            __syncthreads();
-
-            if (tid == 0) {
-                float u = curand_uniform(my_selection_rng);
-                int target = min(static_cast<int>(u * total_candidates), total_candidates - 1);
-                int target_1based = target + 1;
-
-                // Binary search over thread-level prefix to find owning thread
-                int lo = 0, hi = bdim - 1;
-                while (lo < hi) {
-                    int mid = (lo + hi) >> 1;
-                    if (shared_thread_prefix[mid] < target_1based)
-                        lo = mid + 1;
-                    else
-                        hi = mid;
-                }
-                int owning_tid = lo;
-                int prior = (owning_tid > 0) ? shared_thread_prefix[owning_tid - 1] : 0;
-                int local_target = target - prior;
-
-                // Replay Philox for owning thread's elements (≤ ceil(N/blockDim))
-                int cnt = 0;
-                for (int i = owning_tid; i < n_spins; i += bdim) {
-                    FloatT eff = s_delta_e[i] - offset;
-                    FloatT r2 = philox_uniform<FloatT>(rng_seed, physical, i, global_sweep);
-                    FloatT t2;
-                    if constexpr (std::is_same_v<FloatT, double>) {
-                        t2 = -log(static_cast<double>(r2)) * inv_beta;
-                    } else {
-                        t2 = -__logf(r2) * inv_beta;
-                    }
-                    if (eff <= t2) {
-                        if (cnt == local_target) {
-                            selected = i;
-                            break;
-                        }
-                        cnt++;
-                    }
-                }
-
-                *shared_selected = selected;
-                if (selected >= 0)
-                    *shared_offset = static_cast<FloatT>(0);
-            }
-            __syncthreads();
-
-            selected = *shared_selected;
-
-            if (selected >= 0) {
-                // Update running energy before flip: E_new = E_old + delta_e[selected]
-                if (tid == 0 && energies != nullptr) {
-                    *shared_running_energy += s_delta_e[selected];
-                }
-                // Flip the selected spin
-                if (tid == 0)
-                    s_spins[selected] = -s_spins[selected];
-                __syncthreads();
-
-                // Differential update of delta_E
-                const int8_t new_s_k = s_spins[selected];
-                const size_t sel_row = static_cast<size_t>(selected) * static_cast<size_t>(n_spins);
-                for (int i = tid; i < n_spins; i += bdim) {
-                    if (i == selected) {
-                        s_delta_e[i] = -s_delta_e[i];
-                    } else {
-                        FloatT j_val = __ldg(&J[sel_row + static_cast<size_t>(i)]);
-                        s_delta_e[i] -= static_cast<FloatT>(4) * static_cast<FloatT>(s_spins[i]) *
-                                        static_cast<FloatT>(new_s_k) * j_val;
-                    }
-                }
-            } else {
-                if (tid == 0)
-                    *shared_offset = offset + offset_delta;
-            }
-        } else {
-            // No candidates: increase offset
-            if (tid == 0)
-                *shared_offset = offset + offset_delta;
-        }
-        __syncthreads();
-    }
-
-    // ---- Write back from shared memory (SMR) ----
-    if (use_smr) {
-        for (int i = tid; i < n_spins; i += bdim) {
-            g_spins[i] = shared_spins[i];
-            g_delta_e[i] = shared_delta_e[i];
-        }
-    }
-
-    // ---- Write back running energy ----
-    if (tid == 0 && energies != nullptr) {
-        energies[physical] = *shared_running_energy;
-    }
-
-    // ---- Write back persistent dynamic offset ----
-    if (tid == 0 && offsets != nullptr) {
-        offsets[physical] = *shared_offset;
     }
 }
-
-// Explicit instantiations for daUpdateDenseKernel
-template __global__ void daUpdateDenseKernel<float>(int8_t*, float*, curandState*, const float*,
-                                                    const float*, const float*, float, int, int,
-                                                    bool, const int*, uint64_t, bool, float*,
-                                                    unsigned int, float*);
-template __global__ void daUpdateDenseKernel<double>(int8_t*, double*, curandState*, const double*,
-                                                     const double*, const double*, double, int, int,
-                                                     bool, const int*, uint64_t, bool, double*,
-                                                     unsigned int, double*);
-
-// Explicit instantiations for computeInitialDeltaEKernel
-template __global__ void computeInitialDeltaEKernel<float>(const int8_t*, const float*,
-                                                           const float*, float*, int, int);
-template __global__ void computeInitialDeltaEKernel<double>(const int8_t*, const double*,
-                                                            const double*, double*, int, int);
-
-// ============================================================================
-// Energy computation kernel (unchanged logic, added __restrict__ / __ldg)
-// ============================================================================
 
 /**
  * @brief Compute energy for all replicas (dense mode).
  *
- * Uses dimod convention: E = Σ_i h_i s_i + Σ_{i<j} J_ij s_i s_j
+ * E = Σ_i s_i (h_i + Σ_{j>i} J_ij s_j), the dimod convention over the upper
+ * triangle.  One block per replica; each warp handles rows i ≡ warp (mod
+ * warps) and reads J[i][j>i] contiguously.  Per-warp partials are reduced in a
+ * fixed order, so the result is deterministic.
  *
- * Energy is accumulated per-thread, stored in shared memory, and then
- * reduced with a power-of-two tree reduction.  Block size must be a
- * power of two (enforced by the caller via select_power_of_two_threads).
- *
- * Grid:  (n_replicas, 1, 1)  — one block per replica.
- * Block: power-of-two threads ≤ n_spins.
- * Shared memory: blockDim.x × sizeof(FloatT) for the reduction tree.
- *
- * @tparam FloatT      float or double
- * @param spins        Spin configurations [n_replicas × n_spins] (int8, ±1).
- * @param h            Linear biases [n_spins].
- * @param J            Interaction matrix [n_spins × n_spins], row-major.
- * @param energies     Output energies [n_replicas].
- * @param n_spins      Number of spin variables.
- * @param n_replicas   Number of replicas (grid size).
+ * Grid:  (n_replicas, 1, 1)
+ * Block: multiple of 32 threads, at most 1024.
  */
 template <typename FloatT>
-__global__ void computeEnergyKernel(const int8_t* __restrict__ spins, const FloatT* __restrict__ h,
-                                    const FloatT* __restrict__ J, FloatT* __restrict__ energies,
-                                    int n_spins, int n_replicas) {
-    int replica = blockIdx.x;
+__launch_bounds__(1024) __global__
+    void computeEnergyKernel(const int8_t* __restrict__ spins, const FloatT* __restrict__ h,
+                             const FloatT* __restrict__ J, FloatT* __restrict__ energies,
+                             int n_spins, int n_replicas) {
+    const int replica = blockIdx.x;
     if (replica >= n_replicas)
         return;
 
-    const int8_t* my_spins = spins + replica * n_spins;
-    extern __shared__ char shared_energy_raw[];
-    FloatT* shared_energy = reinterpret_cast<FloatT*>(shared_energy_raw);
+    __shared__ FloatT warp_partials[32];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int num_warps = static_cast<int>(blockDim.x) >> 5;
+    const int8_t* my_spins = spins + static_cast<size_t>(replica) * n_spins;
 
-    FloatT local_energy = static_cast<FloatT>(0);
-
-    for (int i = threadIdx.x; i < n_spins; i += blockDim.x) {
-        local_energy += h[i] * static_cast<FloatT>(my_spins[i]);
-    }
-
-    for (int i = threadIdx.x; i < n_spins; i += blockDim.x) {
-        const size_t row_offset = static_cast<size_t>(i) * static_cast<size_t>(n_spins);
-        for (int j = i + 1; j < n_spins; j++) {
-            local_energy += __ldg(&J[row_offset + static_cast<size_t>(j)]) *
-                            static_cast<FloatT>(my_spins[i]) * static_cast<FloatT>(my_spins[j]);
+    FloatT partial = static_cast<FloatT>(0);
+    for (int i = warp; i < n_spins; i += num_warps) {
+        const FloatT* row = J + static_cast<size_t>(i) * static_cast<size_t>(n_spins);
+        FloatT upper = static_cast<FloatT>(0);
+        for (int j = i + 1 + lane; j < n_spins; j += 32) {
+            upper += __ldg(&row[j]) * static_cast<FloatT>(my_spins[j]);
         }
+        upper = warpReduceSum(upper);
+        partial += static_cast<FloatT>(my_spins[i]) * (h[i] + upper);
     }
 
-    shared_energy[threadIdx.x] = local_energy;
+    if (lane == 0)
+        warp_partials[warp] = partial;
     __syncthreads();
 
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (threadIdx.x < s) {
-            shared_energy[threadIdx.x] += shared_energy[threadIdx.x + s];
-        }
-        __syncthreads();
-    }
-
-    if (threadIdx.x == 0) {
-        energies[replica] = shared_energy[0];
+    if (warp == 0) {
+        FloatT total = (lane < num_warps) ? warp_partials[lane] : static_cast<FloatT>(0);
+        total = warpReduceSum(total);
+        if (lane == 0)
+            energies[replica] = total;
     }
 }
 
-// Explicit instantiations for computeEnergyKernel
-template __global__ void computeEnergyKernel<float>(const int8_t*, const float*, const float*,
-                                                    float*, int, int);
-template __global__ void computeEnergyKernel<double>(const int8_t*, const double*, const double*,
-                                                     double*, int, int);
+// ============================================================================
+// Register-resident dense update kernel (N ≤ K × blockDim)
+// ============================================================================
+
+/**
+ * @brief Dense DA update with all per-spin state held in registers.
+ *
+ * Thread tid owns spins i = tid + k·blockDim for k < K.  ΔE values sit in
+ * de[K]; spin signs are bits of @c negative (bit k set ⇔ s_i = −1).  The
+ * dynamic offset and running energy are replicated in every thread, which all
+ * apply the same deterministic updates.
+ *
+ * Per sweep:
+ *  1. Acceptance bitmask from ΔE_i − E_off ≤ −ln(u_i)/β.
+ *  2. Block exclusive scan of per-thread counts (one barrier).  With no
+ *     candidate the offset grows and the sweep ends here.
+ *  3. target = ⌊x·total / 2^32⌋; the thread whose range holds target flips
+ *     its candidate in registers and publishes (index, old ΔE, new sign).
+ *  4. Second barrier; every thread reads the selection, then updates its ΔE
+ *     from the selected J row.
+ *
+ * Small K (float ≤ 8, double ≤ 2) prefetches the next sweep's draws into
+ * neg_log[K] while the J row is in flight.  Larger K would spill with that
+ * extra array, so it generates each Philox block inside the acceptance test.
+ *
+ * Grid:  (n_replicas, 1, 1) — one block per temperature index
+ * Block: multiple of 32, with K·blockDim ≥ n_spins
+ */
+template <typename FloatT, int K>
+__launch_bounds__(1024, 1) __global__ void daUpdateDenseRegKernel(DenseUpdateParams<FloatT> p) {
+    static_assert(K >= 1 && K <= 32, "K must fit in a 32-bit mask");
+
+    __shared__ int warp_totals[2][32];
+    __shared__ unsigned int selection_words[2];
+    __shared__ int selected_index;
+    __shared__ int selected_spin;
+    __shared__ FloatT selected_delta_e;
+
+    const int tid = threadIdx.x;
+    const int bdim = static_cast<int>(blockDim.x);
+    const int temp_idx = blockIdx.x;
+    const int physical = (p.replica_map != nullptr) ? p.replica_map[temp_idx] : temp_idx;
+    const int n_spins = p.n_spins;
+
+    int8_t* g_spins = p.spins + static_cast<size_t>(physical) * n_spins;
+    FloatT* g_delta_e = p.delta_e + static_cast<size_t>(physical) * n_spins;
+    const FloatT* my_betas =
+        p.per_replica_schedule ? (p.betas + static_cast<size_t>(temp_idx) * p.num_sweeps) : p.betas;
+
+    // Thread 0 computes each sweep's selection word one sweep ahead into
+    // selection_words[sweep & 1]; it is read after that sweep's scan barrier.
+    // The buffer is rewritten only after the next barrier, once every thread
+    // has read it.
+    if (tid == 0 && p.num_sweeps > 0)
+        selection_words[0] = selectionWord(p.rng_seed, p.sweep_offset, physical);
+
+    // ---- Load owned state into registers ----
+    FloatT de[K];
+    uint32_t negative = 0;
+    uint32_t valid = 0;
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        const int i = tid + k * bdim;
+        de[k] = static_cast<FloatT>(0);
+        if (i < n_spins) {
+            de[k] = g_delta_e[i];
+            valid |= 1u << k;
+            if (g_spins[i] < 0)
+                negative |= 1u << k;
+        }
+    }
+    FloatT offset = (p.offsets != nullptr) ? p.offsets[physical] : static_cast<FloatT>(0);
+    FloatT energy = (p.energies != nullptr) ? p.energies[physical] : static_cast<FloatT>(0);
+
+    // Prefetching keeps K extra values live; the cut-offs are where ptxas
+    // starts spilling under the 64-register budget (sm_80).
+    constexpr bool kPrefetchDraws = std::is_same_v<FloatT, double> ? (K <= 2) : (K <= 8);
+    static_assert(kPrefetchDraws || K % kPhiloxValuesPerBlock<FloatT> == 0,
+                  "Fused draws need whole Philox blocks");
+    constexpr int kPerBlock = kPhiloxValuesPerBlock<FloatT>;
+    FloatT neg_log[kPrefetchDraws ? K : 1];
+    AcceptanceDraws<FloatT, kPrefetchDraws ? K : kPerBlock> draws;
+    FloatT beta_next = static_cast<FloatT>(1);
+    if (p.num_sweeps > 0) {
+        if constexpr (kPrefetchDraws)
+            draws.prepare(neg_log, p.rng_seed, p.sweep_offset, /*fresh=*/true, tid, physical);
+        beta_next = my_betas[0];
+    }
+
+    // Work for the next sweep that does not depend on the current selection.
+    auto prepare_next_sweep = [&](unsigned int next_global_sweep, int next_sweep) {
+        if constexpr (kPrefetchDraws)
+            draws.prepare(neg_log, p.rng_seed, next_global_sweep, /*fresh=*/false, tid, physical);
+        if (tid == 0)
+            selection_words[next_sweep & 1] =
+                selectionWord(p.rng_seed, next_global_sweep, physical);
+    };
+
+    for (int sweep = 0; sweep < p.num_sweeps; ++sweep) {
+        const FloatT inv_beta = inverseOf(beta_next);
+        const bool has_next = (sweep + 1 < p.num_sweeps);
+        if (has_next)
+            beta_next = __ldg(&my_betas[sweep + 1]);
+        const unsigned int global_sweep = p.sweep_offset + static_cast<unsigned int>(sweep);
+
+        // ---- 1. Acceptance bitmask ----
+        uint32_t accepted = 0;
+        if constexpr (kPrefetchDraws) {
+#pragma unroll
+            for (int k = 0; k < K; ++k) {
+                if (de[k] - offset <= neg_log[k] * inv_beta)
+                    accepted |= 1u << k;
+            }
+        } else {
+#pragma unroll
+            for (int g = 0; g < K / kPerBlock; ++g) {
+                const uint4 block = acceptanceBlock(p.rng_seed, global_sweep, g, tid, physical);
+#pragma unroll
+                for (int j = 0; j < kPerBlock; ++j) {
+                    const int k = g * kPerBlock + j;
+                    if (de[k] - offset <= philox_neg_log<FloatT>(block, j) * inv_beta)
+                        accepted |= 1u << k;
+                }
+            }
+        }
+        accepted &= valid;
+        const int count = __popc(accepted);
+
+        // ---- 2. Single-barrier scan ----
+        const BlockScanResult scan = blockExclusiveScan(count, warp_totals[sweep & 1]);
+        const unsigned int sel_word = selection_words[sweep & 1];
+        if (scan.total == 0) {
+            offset += p.offset_delta;
+            if (has_next)
+                prepare_next_sweep(global_sweep + 1u, sweep + 1);
+            continue;
+        }
+
+        // ---- 3. Owner flips its candidate ----
+        const int target = philox_uniform_index(sel_word, scan.total);
+        if (target >= scan.exclusive && target < scan.exclusive + count) {
+            uint32_t remaining = accepted;
+            for (int skip = target - scan.exclusive; skip > 0; --skip)
+                remaining &= remaining - 1u;
+            const int k_sel = __ffs(remaining) - 1;
+            FloatT old_de = static_cast<FloatT>(0);
+#pragma unroll
+            for (int k = 0; k < K; ++k) {
+                if (k == k_sel) {
+                    old_de = de[k];
+                    de[k] = -de[k];
+                }
+            }
+            negative ^= 1u << k_sel;
+            selected_index = tid + k_sel * bdim;
+            selected_delta_e = old_de;
+            selected_spin = ((negative >> k_sel) & 1u) ? -1 : 1;
+        }
+        __syncthreads();
+
+        const int sel = selected_index;
+        const FloatT new_s_sel = static_cast<FloatT>(selected_spin);
+        energy += selected_delta_e;
+        offset = static_cast<FloatT>(0);
+
+        // ---- 4. ΔE update (J loads overlap next-sweep draws when prefetching) ----
+        const FloatT* row = p.J + static_cast<size_t>(sel) * static_cast<size_t>(n_spins) + tid;
+        if constexpr (kPrefetchDraws) {
+            FloatT j_val[K];
+#pragma unroll
+            for (int k = 0; k < K; ++k) {
+                j_val[k] =
+                    (tid + k * bdim < n_spins) ? __ldg(&row[k * bdim]) : static_cast<FloatT>(0);
+            }
+            if (has_next)
+                prepare_next_sweep(global_sweep + 1u, sweep + 1);
+#pragma unroll
+            for (int k = 0; k < K; ++k)
+                applyCouplingUpdate(de[k], j_val[k], negative, k, new_s_sel, tid + k * bdim != sel);
+        } else {
+            if (has_next)
+                prepare_next_sweep(global_sweep + 1u, sweep + 1);
+#pragma unroll
+            for (int k = 0; k < K; ++k) {
+                const int i = tid + k * bdim;
+                if (i < n_spins)
+                    applyCouplingUpdate(de[k], __ldg(&row[k * bdim]), negative, k, new_s_sel,
+                                        i != sel);
+            }
+        }
+    }
+
+    // ---- Write back ----
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        const int i = tid + k * bdim;
+        if (i < n_spins) {
+            g_delta_e[i] = de[k];
+            g_spins[i] = ((negative >> k) & 1u) ? static_cast<int8_t>(-1) : static_cast<int8_t>(1);
+        }
+    }
+    if (tid == 0) {
+        if (p.energies != nullptr)
+            p.energies[physical] = energy;
+        if (p.offsets != nullptr)
+            p.offsets[physical] = offset;
+    }
+}
+
+// ============================================================================
+// Generic dense update kernel (any N)
+// ============================================================================
+
+/**
+ * @brief Dense DA update for problems beyond the register-resident limit.
+ *
+ * Same transition as daUpdateDenseRegKernel.  Spins and ΔE stay in global
+ * memory.  Thread tid owns i = tid + k·blockDim; the owning
+ * thread regenerates its own acceptance draws to find the selected candidate,
+ * so no per-spin flags are stored.
+ *
+ * float allows two resident 1024-thread blocks per SM (32 registers); double
+ * needs more registers to avoid spills and allows one.
+ *
+ * Grid:  (n_replicas, 1, 1)
+ * Block: multiple of 32, at most 1024
+ */
+template <typename FloatT>
+__launch_bounds__(1024, std::is_same_v<FloatT, double> ? 1 : 2) __global__
+    void daUpdateDenseKernel(DenseUpdateParams<FloatT> p) {
+    constexpr int kPerBlock = kPhiloxValuesPerBlock<FloatT>;
+    __shared__ int warp_totals[2][32];
+    __shared__ unsigned int selection_words[2];  // same protocol as the register kernel
+    __shared__ int selected_index;
+    __shared__ FloatT selected_delta_e;
+
+    const int tid = threadIdx.x;
+    const int bdim = static_cast<int>(blockDim.x);
+    const int temp_idx = blockIdx.x;
+    const int physical = (p.replica_map != nullptr) ? p.replica_map[temp_idx] : temp_idx;
+    const int n_spins = p.n_spins;
+
+    int8_t* spins = p.spins + static_cast<size_t>(physical) * n_spins;
+    FloatT* delta_e = p.delta_e + static_cast<size_t>(physical) * n_spins;
+    const FloatT* my_betas =
+        p.per_replica_schedule ? (p.betas + static_cast<size_t>(temp_idx) * p.num_sweeps) : p.betas;
+
+    FloatT offset = (p.offsets != nullptr) ? p.offsets[physical] : static_cast<FloatT>(0);
+    FloatT energy = (p.energies != nullptr) ? p.energies[physical] : static_cast<FloatT>(0);
+    FloatT beta_next = (p.num_sweeps > 0) ? my_betas[0] : static_cast<FloatT>(1);
+    if (tid == 0 && p.num_sweeps > 0)
+        selection_words[0] = selectionWord(p.rng_seed, p.sweep_offset, physical);
+
+    for (int sweep = 0; sweep < p.num_sweeps; ++sweep) {
+        const FloatT inv_beta = inverseOf(beta_next);
+        const bool has_next = (sweep + 1 < p.num_sweeps);
+        if (has_next)
+            beta_next = __ldg(&my_betas[sweep + 1]);
+        const unsigned int global_sweep = p.sweep_offset + static_cast<unsigned int>(sweep);
+
+        // ---- Count own candidates ----
+        int count = 0;
+        {
+            uint4 block = make_uint4(0u, 0u, 0u, 0u);
+            int k = 0;
+            for (int i = tid; i < n_spins; i += bdim, ++k) {
+                const int j = k % kPerBlock;
+                if (j == 0)
+                    block = acceptanceBlock(p.rng_seed, global_sweep, k / kPerBlock, tid, physical);
+                if (delta_e[i] - offset <= philox_neg_log<FloatT>(block, j) * inv_beta)
+                    ++count;
+            }
+        }
+
+        const BlockScanResult scan = blockExclusiveScan(count, warp_totals[sweep & 1]);
+        const unsigned int sel_word = selection_words[sweep & 1];
+        if (tid == 0 && has_next)
+            selection_words[(sweep + 1) & 1] =
+                selectionWord(p.rng_seed, global_sweep + 1u, physical);
+        if (scan.total == 0) {
+            offset += p.offset_delta;
+            continue;
+        }
+
+        // ---- Owner replays its draws to locate and flip the candidate ----
+        const int target = philox_uniform_index(sel_word, scan.total);
+        if (target >= scan.exclusive && target < scan.exclusive + count) {
+            int remaining = target - scan.exclusive;
+            uint4 block = make_uint4(0u, 0u, 0u, 0u);
+            int k = 0;
+            for (int i = tid; i < n_spins; i += bdim, ++k) {
+                const int j = k % kPerBlock;
+                if (j == 0)
+                    block = acceptanceBlock(p.rng_seed, global_sweep, k / kPerBlock, tid, physical);
+                if (delta_e[i] - offset <= philox_neg_log<FloatT>(block, j) * inv_beta) {
+                    if (remaining == 0) {
+                        selected_index = i;
+                        selected_delta_e = delta_e[i];
+                        spins[i] = -spins[i];
+                        delta_e[i] = -delta_e[i];
+                        break;
+                    }
+                    --remaining;
+                }
+            }
+        }
+        __syncthreads();
+
+        const int sel = selected_index;
+        energy += selected_delta_e;
+        offset = static_cast<FloatT>(0);
+
+        // ---- ΔE update for owned indices ----
+        const FloatT new_s_sel = static_cast<FloatT>(spins[sel]);
+        const FloatT* row = p.J + static_cast<size_t>(sel) * static_cast<size_t>(n_spins);
+        for (int i = tid; i < n_spins; i += bdim) {
+            if (i != sel) {
+                delta_e[i] -= static_cast<FloatT>(4) * static_cast<FloatT>(spins[i]) * new_s_sel *
+                              __ldg(&row[i]);
+            }
+        }
+        // The next write to spins[sel] or selected_index happens only after
+        // the next sweep's scan barrier, which every thread reaches after the
+        // reads above.
+    }
+
+    if (tid == 0) {
+        if (p.energies != nullptr)
+            p.energies[physical] = energy;
+        if (p.offsets != nullptr)
+            p.offsets[physical] = offset;
+    }
+}
+
+// ============================================================================
+// Host-side launchers
+// ============================================================================
+
+template <typename FloatT>
+void launchDenseUpdate(const DenseUpdateParams<FloatT>& params, int n_replicas, int threads,
+                       int reg_k, cudaStream_t stream) {
+    if (n_replicas <= 0)
+        return;
+    // Both kernels scan with full-warp shuffles, and the register kernel only
+    // touches spins i < reg_k × threads.
+    if (threads < 32 || threads > 1024 || threads % 32 != 0) {
+        throw std::invalid_argument(
+            "Dense update block size must be a multiple of 32 in [32, 1024], got " +
+            std::to_string(threads));
+    }
+    if (reg_k > 0 && static_cast<long long>(reg_k) * threads < params.n_spins) {
+        throw std::invalid_argument("Register-resident dense kernel covers " +
+                                    std::to_string(static_cast<long long>(reg_k) * threads) +
+                                    " spins (K=" + std::to_string(reg_k) + " x " +
+                                    std::to_string(threads) +
+                                    " threads) but n_spins=" + std::to_string(params.n_spins));
+    }
+    switch (reg_k) {
+        case 0:
+            daUpdateDenseKernel<FloatT><<<n_replicas, threads, 0, stream>>>(params);
+            break;
+        case 1:
+            daUpdateDenseRegKernel<FloatT, 1><<<n_replicas, threads, 0, stream>>>(params);
+            break;
+        case 2:
+            daUpdateDenseRegKernel<FloatT, 2><<<n_replicas, threads, 0, stream>>>(params);
+            break;
+        case 4:
+            daUpdateDenseRegKernel<FloatT, 4><<<n_replicas, threads, 0, stream>>>(params);
+            break;
+        case 8:
+            daUpdateDenseRegKernel<FloatT, 8><<<n_replicas, threads, 0, stream>>>(params);
+            break;
+        case 16:
+            if constexpr (kDenseRegMaxK<FloatT> >= 16) {
+                daUpdateDenseRegKernel<FloatT, 16><<<n_replicas, threads, 0, stream>>>(params);
+                break;
+            }
+            [[fallthrough]];
+        default:
+            throw std::invalid_argument("Unsupported register-resident elements per thread: " +
+                                        std::to_string(reg_k));
+    }
+    CUDA_CHECK_LAST_ERROR();
+}
+
+template <typename FloatT>
+void launchInitialDeltaE(const int8_t* spins, const FloatT* h, const FloatT* J, FloatT* delta_e,
+                         int n_spins, int n_replicas, cudaStream_t stream) {
+    if (n_spins <= 0 || n_replicas <= 0)
+        return;
+    constexpr int kRowsPerBlock = kInitialDeltaEThreads / 32;
+    const int row_blocks = (n_spins + kRowsPerBlock - 1) / kRowsPerBlock;
+    const int replica_stride =
+        std::max(1, std::min({n_replicas, 65535, kInitialDeltaETargetBlocks / row_blocks}));
+    const dim3 grid(static_cast<unsigned int>(row_blocks),
+                    static_cast<unsigned int>(replica_stride));
+    computeInitialDeltaEKernel<FloatT>
+        <<<grid, kInitialDeltaEThreads, 0, stream>>>(spins, h, J, delta_e, n_spins, n_replicas);
+    CUDA_CHECK_LAST_ERROR();
+}
+
+template <typename FloatT>
+void launchDenseEnergy(const int8_t* spins, const FloatT* h, const FloatT* J, FloatT* energies,
+                       int n_spins, int n_replicas, cudaStream_t stream) {
+    if (n_replicas <= 0)
+        return;
+    const int threads = std::min(1024, std::max(32, ((n_spins + 31) / 32) * 32));
+    computeEnergyKernel<FloatT>
+        <<<n_replicas, threads, 0, stream>>>(spins, h, J, energies, n_spins, n_replicas);
+    CUDA_CHECK_LAST_ERROR();
+}
+
+// Explicit instantiations
+template void launchDenseUpdate<float>(const DenseUpdateParams<float>&, int, int, int,
+                                       cudaStream_t);
+template void launchDenseUpdate<double>(const DenseUpdateParams<double>&, int, int, int,
+                                        cudaStream_t);
+template void launchInitialDeltaE<float>(const int8_t*, const float*, const float*, float*, int,
+                                         int, cudaStream_t);
+template void launchInitialDeltaE<double>(const int8_t*, const double*, const double*, double*, int,
+                                          int, cudaStream_t);
+template void launchDenseEnergy<float>(const int8_t*, const float*, const float*, float*, int, int,
+                                       cudaStream_t);
+template void launchDenseEnergy<double>(const int8_t*, const double*, const double*, double*, int,
+                                        int, cudaStream_t);
 
 }  // namespace digitalannealer

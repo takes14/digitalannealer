@@ -198,6 +198,68 @@ class TestDASampler:
             )
             assert np.isclose(energy, expected_energy, atol=1e-4)
 
+    @pytest.mark.parametrize(
+        ("n_spins", "dtype"),
+        [
+            # float32 exact fits (every register slot valid): K=1/2/4 with 256
+            # threads, K=4/8 with 1024 threads.  K=16 × 1024 = 16384 is left to
+            # the C++ exact-fit tests to keep host memory small.
+            (256, np.float32),
+            (512, np.float32),
+            (1024, np.float32),
+            (4096, np.float32),
+            (8192, np.float32),
+            # float32 one past each switch: K=1→2 at 257, 2→4 at 513,
+            # 256→1024 threads at 1025, K=4→8 at 4097, K=8→16 at 8193
+            (257, np.float32),
+            (513, np.float32),
+            (1025, np.float32),
+            (4097, np.float32),
+            (8193, np.float32),
+            # float64 exact fits: K=1/2 with 256 threads, K=2/4/8 with 1024
+            (256, np.float64),
+            (512, np.float64),
+            (2048, np.float64),
+            (4096, np.float64),
+            (8192, np.float64),
+            # float64 one past each switch: K=1→2 at 257, 256→1024 threads at
+            # 513, K=2→4 at 2049, K=4→8 at 4097, generic kernel at 8193
+            (257, np.float64),
+            (513, np.float64),
+            (2049, np.float64),
+            (4097, np.float64),
+            (8193, np.float64),
+        ],
+    )
+    def test_dense_kernel_size_boundaries(self, n_spins, dtype):
+        """Dense sizes at and just past each kernel-variant switch are reproducible
+        and report energies that match a recomputation from the returned samples."""
+        rng = np.random.default_rng(n_spins)
+        h = rng.standard_normal(n_spins, dtype=dtype)
+        # Built in place (one extra temporary for the transpose) so the largest
+        # cases stay near two N×N copies of host memory.
+        J = rng.standard_normal((n_spins, n_spins), dtype=dtype)
+        J += J.T
+        np.fill_diagonal(J, 0)  # symmetric, so normalization keeps it as is
+
+        result1, result2 = (
+            DASampler(seed=2024).sample_ising(
+                h, J, num_sweeps=200, num_reads=2, dtype=dtype
+            )
+            for _ in range(2)
+        )
+
+        np.testing.assert_array_equal(result1.record.sample, result2.record.sample)
+        np.testing.assert_array_equal(result1.record.energy, result2.record.energy)
+
+        rtol = 1e-4 if dtype == np.float32 else 1e-9
+        for sample, energy in result1.data(["sample", "energy"]):
+            spins = np.array([sample[i] for i in range(n_spins)], dtype=dtype)
+            expected = float(np.dot(h, spins)) + 0.5 * float(np.dot(spins, J @ spins))
+            assert np.isclose(energy, expected, rtol=rtol, atol=1e-3), (
+                f"N={n_spins}: energy {energy} vs recomputed {expected}"
+            )
+
 
 class TestDASamplerSparse:
     """Tests for DASampler sparse mode (CSR format)."""

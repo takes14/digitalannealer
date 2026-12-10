@@ -5,9 +5,9 @@
  * This header consolidates kernel forward declarations that are shared between
  * da_engine.cu and pt_engine.cu, eliminating duplication and ensuring consistency.
  *
- * Updated for Philox-based RNG optimisation: initSpinsKernel no longer takes
- * curandState*, and daUpdateDenseKernel has a new signature (no rng_states,
- * added rng_seed + use_smr).  daUpdateSparseKernel similarly updated.
+ * The dense update and initialisation kernels are reached through host-side
+ * launchers (launchDenseUpdate, launchInitialDeltaE, launchDenseEnergy) that
+ * own their grid shapes.
  */
 
 #pragma once
@@ -15,7 +15,9 @@
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace digitalannealer {
 
@@ -37,43 +39,79 @@ __global__ void initRngStates(curandState* states, int num_states, uint64_t seed
 __global__ void initSpinsKernel(int8_t* spins, int n_spins, int n_replicas, uint64_t seed);
 
 // =============================================================================
-// Dense mode kernels (defined in da_update_dense.cu)
+// Dense mode (defined in da_update_dense.cu)
 // =============================================================================
 
 /**
- * @brief Compute initial delta_E for all spins (dense mode)
- */
-template <typename FloatT>
-__global__ void computeInitialDeltaEKernel(const int8_t* spins, const FloatT* h, const FloatT* J,
-                                           FloatT* delta_e, int n_spins, int n_replicas);
-
-/**
- * @brief Main DA update kernel for dense mode (optimised).
+ * @brief Largest elements-per-thread K of the register-resident dense kernel.
  *
- * Key changes from original:
- * - No curandState* rng_states parameter (Philox stateless RNG)
- * - Added rng_seed (uint64_t) and use_smr (bool) parameters
- * - Supports SMR path (spins/delta_e in shared memory) when use_smr=true
- * - Uses parallel prefix-sum for candidate selection
- * - Added energies pointer for incremental per-replica energy tracking
- *   (used by PT engine; pass nullptr to disable tracking)
- * - Added sweep_offset for Philox RNG continuity across kernel re-launches
- * - Added offsets pointer for persistent dynamic offset across kernel re-launches
+ * Problems with N ≤ K_max × blockDim run in daUpdateDenseRegKernel; larger
+ * ones use the generic kernel.  double holds twice the registers per value, so
+ * its limit is lower to avoid spills.
  */
 template <typename FloatT>
-__global__ void daUpdateDenseKernel(int8_t* spins, FloatT* delta_e, curandState* selection_rng,
-                                    const FloatT* h, const FloatT* J, const FloatT* betas,
-                                    FloatT offset_delta, int n_spins, int num_sweeps,
-                                    bool per_replica_schedule, const int* replica_map,
-                                    uint64_t rng_seed, bool use_smr, FloatT* energies,
-                                    unsigned int sweep_offset = 0, FloatT* offsets = nullptr);
+inline constexpr int kDenseRegMaxK = std::is_same_v<FloatT, double> ? 8 : 16;
 
 /**
- * @brief Compute energy for all replicas (dense mode)
+ * @brief Arguments shared by the dense update kernels.
+ *
+ * @var spins                Spin configurations [n_physical × n_spins] (±1).
+ * @var delta_e              ΔE per spin [n_physical × n_spins], kept up to date.
+ * @var J                    Interaction matrix [n_spins × n_spins], row-major.
+ * @var betas                Inverse temperatures: [num_sweeps], or
+ *                           [n_replicas × num_sweeps] when per_replica_schedule.
+ * @var offset_delta         Dynamic offset increment after a sweep without flips.
+ * @var replica_map          temp_idx → physical replica (nullptr for identity).
+ * @var rng_seed             Base seed of the stateless Philox streams.
+ * @var energies             Running energy per physical replica (nullptr to skip).
+ * @var sweep_offset         Global index of the first sweep, for RNG continuity
+ *                           across launches.
+ * @var offsets              Persistent dynamic offset per physical replica
+ *                           (nullptr to start from 0 and discard).
  */
 template <typename FloatT>
-__global__ void computeEnergyKernel(const int8_t* spins, const FloatT* h, const FloatT* J,
-                                    FloatT* energies, int n_spins, int n_replicas);
+struct DenseUpdateParams {
+    int8_t* spins = nullptr;
+    FloatT* delta_e = nullptr;
+    const FloatT* J = nullptr;
+    const FloatT* betas = nullptr;
+    FloatT offset_delta = FloatT(0);
+    int n_spins = 0;
+    int num_sweeps = 0;
+    bool per_replica_schedule = false;
+    const int* replica_map = nullptr;
+    uint64_t rng_seed = 0;
+    FloatT* energies = nullptr;
+    unsigned int sweep_offset = 0;
+    FloatT* offsets = nullptr;
+};
+
+/**
+ * @brief Launch the dense DA update for @p n_replicas temperature indices.
+ *
+ * @param threads  Block size (multiple of 32, at most 1024).
+ * @param reg_k    Elements per thread for the register-resident kernel
+ *                 (1, 2, 4, 8, or 16 for float, with reg_k × threads ≥ n_spins),
+ *                 or 0 for the generic global-memory kernel.
+ * @throws std::invalid_argument if @p threads or @p reg_k violates the above.
+ */
+template <typename FloatT>
+void launchDenseUpdate(const DenseUpdateParams<FloatT>& params, int n_replicas, int threads,
+                       int reg_k, cudaStream_t stream);
+
+/**
+ * @brief Compute initial ΔE for all spins of @p n_replicas replicas (dense mode).
+ */
+template <typename FloatT>
+void launchInitialDeltaE(const int8_t* spins, const FloatT* h, const FloatT* J, FloatT* delta_e,
+                         int n_spins, int n_replicas, cudaStream_t stream);
+
+/**
+ * @brief Compute the energy of each of @p n_replicas replicas (dense mode).
+ */
+template <typename FloatT>
+void launchDenseEnergy(const int8_t* spins, const FloatT* h, const FloatT* J, FloatT* energies,
+                       int n_spins, int n_replicas, cudaStream_t stream);
 
 // =============================================================================
 // Sparse mode kernels (defined in da_update_sparse.cu)
