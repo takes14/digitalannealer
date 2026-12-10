@@ -56,6 +56,7 @@ Before installing, ensure your environment meets the following requirements:
 
 **Build configuration notes:**
 
+- **Host compiler:** The C++ compiler that CMake selects (`CXX`, or `-DCMAKE_CXX_COMPILER`) is also passed to `nvcc` as its host compiler, so the whole extension is built with one toolchain. If `nvcc` rejects that compiler (for example, a version newer than your CUDA release supports), the configure step warns and `nvcc` keeps its default host compiler. Set `CUDAHOSTCXX` or `-DCMAKE_CUDA_HOST_COMPILER` to override `nvcc` separately. For a portable build, use GCC (for example `CXX=g++ uv pip install .`): with the NVIDIA HPC SDK (`CXX=nvc++`), the module depends on NVHPC runtime libraries and is optimized for the build machine's CPU.
 - **GPU architectures:** By default the build targets the GPUs reported by `nvidia-smi`. If `nvcc` cannot target a GPU directly, the build uses the closest compatible architecture, and fails with an explanation if none exists. Without a visible GPU, it targets `DA_DEFAULT_CUDA_ARCHITECTURES` (Turing through Blackwell, limited to what your `nvcc` supports). This fallback also embeds PTX, so other GPUs from Turing onward can JIT-compile the kernels on first use. Set `CUDAARCHS` or `-DCMAKE_CUDA_ARCHITECTURES` to choose explicitly, for example when building on one machine for another.
 
 ---

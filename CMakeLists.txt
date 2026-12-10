@@ -19,9 +19,9 @@ suffix (e.g. 90-virtual) are used as-is."
 project(digitalannealer LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------------------
-# CUDA toolchain setup. Everything below runs before enable_language(CUDA): the
-# architectures must be known before CMake identifies the CUDA compiler, which otherwise
-# caches nvcc's defaults (e.g. sm_75 on CUDA 13) as if the user chose them.
+# CUDA toolchain setup. Everything below runs before enable_language(CUDA): the host
+# compiler and the architectures must be known before CMake identifies the CUDA compiler,
+# which otherwise caches nvcc's defaults (e.g. sm_75 on CUDA 13) as if the user chose them.
 # ---------------------------------------------------------------------------------------
 
 # Locate the CUDA compiler the way CMake does: CMAKE_CUDA_COMPILER, then the CUDACXX
@@ -51,6 +51,56 @@ function(da_find_cuda_compiler out_var)
         endif()
     endif()
     set(${out_var} "" PARENT_SCOPE)
+endfunction()
+
+# Compile the host side of .cu files with the same compiler as the .cpp files when nvcc
+# accepts it. Otherwise nvcc falls back to its own default (gcc on PATH) and the module mixes
+# two host toolchains, e.g. nvc++ for bindings and g++ for kernels when CXX=nvc++.
+function(da_setup_cuda_host_compiler nvcc)
+    if(DEFINED CMAKE_CUDA_HOST_COMPILER OR NOT "$ENV{CUDAHOSTCXX}" STREQUAL "")
+        return() # Explicit user choice.
+    endif()
+    if(EXISTS "${CMAKE_PLATFORM_INFO_DIR}/CMakeCUDACompiler.cmake")
+        return() # This build tree already identified CUDA; its host compiler is fixed.
+    endif()
+    if(NOT nvcc)
+        return()
+    endif()
+    if(NOT "${CMAKE_CXX_COMPILER_ARG1}" STREQUAL "")
+        # CXX was given with arguments, e.g. "ccache g++": CMAKE_CXX_COMPILER alone is not
+        # a usable -ccbin. (Prefer CMAKE_CXX_COMPILER_LAUNCHER for ccache.)
+        message(
+            STATUS
+            "CXX has arguments (${CMAKE_CXX_COMPILER} ${CMAKE_CXX_COMPILER_ARG1}); nvcc keeps "
+            "its default host compiler. Set CUDAHOSTCXX to choose it."
+        )
+        return()
+    endif()
+
+    # nvcc rejects host compilers newer than it supports; check before handing it over.
+    set(_da_dir "${CMAKE_BINARY_DIR}/CMakeFiles/DaCudaHostCompilerCheck")
+    file(MAKE_DIRECTORY "${_da_dir}")
+    file(WRITE "${_da_dir}/check.cu" "__global__ void da_check() {}\nint main() { return 0; }\n")
+    separate_arguments(_da_flags UNIX_COMMAND "$ENV{CUDAFLAGS} ${CMAKE_CUDA_FLAGS}")
+    execute_process(
+        COMMAND "${nvcc}" -ccbin "${CMAKE_CXX_COMPILER}" ${_da_flags} -c check.cu -o check.o
+        WORKING_DIRECTORY "${_da_dir}"
+        RESULT_VARIABLE _da_result
+        OUTPUT_VARIABLE _da_output
+        ERROR_VARIABLE _da_output
+        TIMEOUT 120
+    )
+    if(_da_result EQUAL 0)
+        set(CMAKE_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}" CACHE FILEPATH "Host compiler for nvcc")
+    else()
+        string(REGEX MATCH "[^\n]*error[^\n]*" _da_error "${_da_output}")
+        message(
+            WARNING
+            "nvcc rejected ${CMAKE_CXX_COMPILER} as its host compiler, so .cu files use nvcc's "
+            "default host compiler while .cpp files use ${CMAKE_CXX_COMPILER}. Set CXX or "
+            "CUDAHOSTCXX to a compiler this CUDA version supports.\n${_da_error}"
+        )
+    endif()
 endfunction()
 
 # Real architectures (e.g. 75;80;...) that nvcc can generate code for, oldest first.
@@ -251,7 +301,16 @@ for GPU ${_da_unbuildable}"
 endfunction()
 
 da_find_cuda_compiler(_da_nvcc)
+da_setup_cuda_host_compiler("${_da_nvcc}")
 da_setup_cuda_architectures("${_da_nvcc}")
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "NVHPC")
+    message(
+        STATUS
+        "Host compiler is NVHPC: the module will depend on NVHPC runtime libraries and "
+        "target this CPU. Configure with CXX=g++ for a portable build."
+    )
+endif()
 
 enable_language(CUDA)
 
