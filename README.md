@@ -51,8 +51,12 @@ Before installing, ensure your environment meets the following requirements:
 - **Hardware:** NVIDIA GPU with CUDA support
 - **Build Tools:**
     - **CUDA Toolkit** (`nvcc` available in your `PATH`)
-    - **CMake 3.18+**
+    - **CMake 3.25+**
     - **C++/CUDA compiler toolchain** with C++17 support
+
+**Build configuration notes:**
+
+- **GPU architectures:** By default the build targets the GPUs reported by `nvidia-smi`. If `nvcc` cannot target a GPU directly, the build uses the closest compatible architecture, and fails with an explanation if none exists. Without a visible GPU, it targets `DA_DEFAULT_CUDA_ARCHITECTURES` (Turing through Blackwell, limited to what your `nvcc` supports). This fallback also embeds PTX, so other GPUs from Turing onward can JIT-compile the kernels on first use. Set `CUDAARCHS` or `-DCMAKE_CUDA_ARCHITECTURES` to choose explicitly, for example when building on one machine for another.
 
 ---
 
