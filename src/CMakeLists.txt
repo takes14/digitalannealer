@@ -45,6 +45,22 @@ if(DA_ENABLE_IPO)
     endif()
 endif()
 
+# Link exactly one CUDA runtime. CMake adds the runtime selected by
+# CMAKE_CUDA_RUNTIME_LIBRARY to CUDA links on its own, so linking CUDA::cudart (shared) as
+# well would put two runtimes in the module. Static (the default) also drops the
+# libcudart.so dependency, so the module loads wherever a recent enough driver is present.
+if(NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
+    set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
+endif()
+string(TOLOWER "${CMAKE_CUDA_RUNTIME_LIBRARY}" _da_cuda_runtime)
+if(_da_cuda_runtime STREQUAL "shared")
+    set(_da_cudart_target CUDA::cudart)
+elseif(_da_cuda_runtime STREQUAL "static")
+    set(_da_cudart_target CUDA::cudart_static)
+else()
+    set(_da_cudart_target "")
+endif()
+
 # Kernel library
 add_library(da_kernels STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/kernels/da_update_dense.cu
@@ -56,10 +72,17 @@ add_library(da_kernels STATIC
 target_include_directories(da_kernels PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
-target_link_libraries(da_kernels PUBLIC
-    CUDA::cudart
-    CUDA::curand
-)
+# Kernels use only the header-only cuRAND device API (curand_kernel.h): take its include
+# directories (math_libs/ in the NVIDIA HPC SDK) without linking libcurand. CUDA::curand
+# exists only when the library was found; the toolkit include directories suffice otherwise.
+if(TARGET CUDA::curand)
+    target_include_directories(da_kernels SYSTEM PUBLIC
+        $<TARGET_PROPERTY:CUDA::curand,INTERFACE_INCLUDE_DIRECTORIES>
+    )
+else()
+    target_include_directories(da_kernels SYSTEM PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
+endif()
+target_link_libraries(da_kernels PUBLIC ${_da_cudart_target})
 set_target_properties(da_kernels PROPERTIES
     CUDA_SEPARABLE_COMPILATION ON
     POSITION_INDEPENDENT_CODE ON
@@ -90,8 +113,6 @@ target_include_directories(_core PRIVATE
 )
 target_link_libraries(_core PRIVATE
     da_kernels
-    CUDA::cudart
-    CUDA::curand
 )
 if(_da_enable_ipo_release)
     set_property(TARGET _core PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
