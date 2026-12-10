@@ -34,29 +34,33 @@ namespace digitalannealer {
 // =============================================================================
 
 /**
- * @brief Build a flat per-replica-per-sweep beta schedule for a single PT interval.
+ * @brief Upload a flat per-replica-per-sweep beta schedule for one PT round.
  *
- * Each replica keeps a constant temperature within an exchange interval, so
- * its schedule is @p sweeps copies of its fixed beta value.  The output is
- * laid out as [replica_0_beta × sweeps | replica_1_beta × sweeps | ...] and
- * is uploaded to d_pt_schedule once per interval.
+ * Each replica keeps a constant temperature within an exchange round, so its
+ * schedule is @p sweeps copies of its fixed beta value, laid out as
+ * [replica_0_beta × sweeps | replica_1_beta × sweeps | ...].  The update
+ * kernel indexes it as betas[temp_idx × num_sweeps + sweep], so the layout
+ * depends on the round length: callers re-upload whenever that length changes
+ * (a shorter final round, then the first full round of the next read).
  *
- * @tparam FloatT     float or double
- * @param betas       Per-replica inverse temperatures [num_replicas].
- * @param num_replicas Number of replicas.
- * @param sweeps      Number of sweeps in this interval.
- * @param schedule    Output vector, resized to (num_replicas × sweeps).
+ * @tparam FloatT       float or double
+ * @param d_schedule    Device buffer of at least num_replicas × sweeps values.
+ * @param betas         Per-replica inverse temperatures [num_replicas] (host).
+ * @param num_replicas  Number of replicas.
+ * @param sweeps        Number of sweeps in this round.
+ * @param stream        Stream to enqueue the copy on.
  */
 template <typename FloatT>
-static void buildConstantBetaSchedule(const FloatT* betas, int num_replicas, int sweeps,
-                                      std::vector<FloatT>& schedule) {
-    schedule.resize(static_cast<size_t>(num_replicas) * sweeps);
+static void uploadConstantBetaSchedule(FloatT* d_schedule, const FloatT* betas, int num_replicas,
+                                       int sweeps, cudaStream_t stream) {
+    std::vector<FloatT> schedule(static_cast<size_t>(num_replicas) * sweeps);
     for (int r = 0; r < num_replicas; r++) {
-        const FloatT beta_r = betas[r];
-        for (int s = 0; s < sweeps; s++) {
-            schedule[r * sweeps + s] = beta_r;
-        }
+        std::fill_n(schedule.begin() + static_cast<size_t>(r) * sweeps, sweeps, betas[r]);
     }
+    // Pageable source: the call returns once the data is staged, so the local
+    // vector may be released immediately.
+    CUDA_CHECK(cudaMemcpyAsync(d_schedule, schedule.data(), schedule.size() * sizeof(FloatT),
+                               cudaMemcpyHostToDevice, stream));
 }
 
 /**
@@ -194,14 +198,6 @@ void pt_exchange_stats_gpu(const FloatT* h, const FloatT* J, const FloatT* betas
     CUDA_CHECK(cudaMemcpyAsync(d_betas, betas, num_replicas * sizeof(FloatT),
                                cudaMemcpyHostToDevice, stream));
 
-    // Build PT schedule
-    std::vector<FloatT> pt_schedule;
-    buildConstantBetaSchedule(betas, num_replicas, exchange_interval, pt_schedule);
-    CUDA_CHECK(
-        cudaMemcpyAsync(d_pt_schedule, pt_schedule.data(),
-                        static_cast<size_t>(num_replicas) * exchange_interval * sizeof(FloatT),
-                        cudaMemcpyHostToDevice, stream));
-
     // Zero stats
     CUDA_CHECK(cudaMemsetAsync(d_attempt_counts, 0, num_pairs * sizeof(int), stream));
     CUDA_CHECK(cudaMemsetAsync(d_accept_counts, 0, num_pairs * sizeof(int), stream));
@@ -220,6 +216,8 @@ void pt_exchange_stats_gpu(const FloatT* h, const FloatT* J, const FloatT* betas
         computeAdaptWarmupExchangeCycles(num_sweeps, exchange_interval);
 
     // Run short PT reads, accumulating exchange stats
+    // Round length the device schedule is currently laid out for (0 = not uploaded).
+    int schedule_sweeps = 0;
     for (int read = 0; read < num_reads; read++) {
         uint64_t actual_seed = generate_pt_actual_seed(seed, read);
         uint64_t exchange_seed = generate_pt_exchange_seed(seed, read);
@@ -255,13 +253,10 @@ void pt_exchange_stats_gpu(const FloatT* h, const FloatT* J, const FloatT* betas
         while (sweeps_done < num_sweeps) {
             const int sweeps_this_round = std::min(exchange_interval, num_sweeps - sweeps_done);
 
-            if (sweeps_this_round < exchange_interval) {
-                std::vector<FloatT> partial_schedule;
-                buildConstantBetaSchedule(betas, num_replicas, sweeps_this_round, partial_schedule);
-                CUDA_CHECK(cudaMemcpyAsync(
-                    d_pt_schedule, partial_schedule.data(),
-                    static_cast<size_t>(num_replicas) * sweeps_this_round * sizeof(FloatT),
-                    cudaMemcpyHostToDevice, stream));
+            if (sweeps_this_round != schedule_sweeps) {
+                uploadConstantBetaSchedule(d_pt_schedule, betas, num_replicas, sweeps_this_round,
+                                           stream);
+                schedule_sweeps = sweeps_this_round;
             }
 
             daUpdateDenseKernel<FloatT>
@@ -361,13 +356,6 @@ void pt_exchange_stats_sparse_gpu(const FloatT* h, const int* row_offsets, const
     CUDA_CHECK(cudaMemcpyAsync(d_betas_dev, betas, num_replicas * sizeof(FloatT),
                                cudaMemcpyHostToDevice, stream));
 
-    std::vector<FloatT> pt_schedule;
-    buildConstantBetaSchedule(betas, num_replicas, exchange_interval, pt_schedule);
-    CUDA_CHECK(
-        cudaMemcpyAsync(d_pt_schedule, pt_schedule.data(),
-                        static_cast<size_t>(num_replicas) * exchange_interval * sizeof(FloatT),
-                        cudaMemcpyHostToDevice, stream));
-
     CUDA_CHECK(cudaMemsetAsync(d_attempt_counts, 0, num_pairs * sizeof(int), stream));
     CUDA_CHECK(cudaMemsetAsync(d_accept_counts, 0, num_pairs * sizeof(int), stream));
 
@@ -382,6 +370,8 @@ void pt_exchange_stats_sparse_gpu(const FloatT* h, const int* row_offsets, const
     const int warmup_exchange_cycles =
         computeAdaptWarmupExchangeCycles(num_sweeps, exchange_interval);
 
+    // Round length the device schedule is currently laid out for (0 = not uploaded).
+    int schedule_sweeps = 0;
     for (int read = 0; read < num_reads; read++) {
         uint64_t actual_seed = generate_pt_actual_seed(seed, read);
         uint64_t exchange_seed = generate_pt_exchange_seed(seed, read);
@@ -418,13 +408,10 @@ void pt_exchange_stats_sparse_gpu(const FloatT* h, const int* row_offsets, const
         while (sweeps_done < num_sweeps) {
             const int sweeps_this_round = std::min(exchange_interval, num_sweeps - sweeps_done);
 
-            if (sweeps_this_round < exchange_interval) {
-                std::vector<FloatT> partial_schedule;
-                buildConstantBetaSchedule(betas, num_replicas, sweeps_this_round, partial_schedule);
-                CUDA_CHECK(cudaMemcpyAsync(
-                    d_pt_schedule, partial_schedule.data(),
-                    static_cast<size_t>(num_replicas) * sweeps_this_round * sizeof(FloatT),
-                    cudaMemcpyHostToDevice, stream));
+            if (sweeps_this_round != schedule_sweeps) {
+                uploadConstantBetaSchedule(d_pt_schedule, betas, num_replicas, sweeps_this_round,
+                                           stream);
+                schedule_sweeps = sweeps_this_round;
             }
 
             daUpdateSparseKernel<FloatT>
@@ -542,14 +529,6 @@ void pt_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_
     CUDA_CHECK(cudaMemcpyAsync(d_betas, betas, num_replicas * sizeof(FloatT),
                                cudaMemcpyHostToDevice, stream));
 
-    // Build & upload PT schedule once
-    std::vector<FloatT> pt_schedule;
-    buildConstantBetaSchedule(betas, num_replicas, exchange_interval, pt_schedule);
-    CUDA_CHECK(
-        cudaMemcpyAsync(d_pt_schedule, pt_schedule.data(),
-                        static_cast<size_t>(num_replicas) * exchange_interval * sizeof(FloatT),
-                        cudaMemcpyHostToDevice, stream));
-
     // ---- Pre-compute kernel params ----
     const int threads_for_replica_kernels = choose_threads_for_1d(prop, 256);
     const DenseKernelLaunchConfig dense_launch =
@@ -563,6 +542,8 @@ void pt_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_
     const int grid_size_replicas =
         (num_replicas + threads_for_replica_kernels - 1) / threads_for_replica_kernels;
 
+    // Round length the device schedule is currently laid out for (0 = not uploaded).
+    int schedule_sweeps = 0;
     // ---- Multi-read loop ----
     for (int read = 0; read < num_reads; read++) {
         uint64_t actual_seed = generate_pt_actual_seed(seed, read);
@@ -605,14 +586,10 @@ void pt_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_
         while (sweeps_done < num_sweeps) {
             const int sweeps_this_round = std::min(exchange_interval, num_sweeps - sweeps_done);
 
-            // Partial last interval: rebuild schedule
-            if (sweeps_this_round < exchange_interval) {
-                std::vector<FloatT> partial_schedule;
-                buildConstantBetaSchedule(betas, num_replicas, sweeps_this_round, partial_schedule);
-                CUDA_CHECK(cudaMemcpyAsync(
-                    d_pt_schedule, partial_schedule.data(),
-                    static_cast<size_t>(num_replicas) * sweeps_this_round * sizeof(FloatT),
-                    cudaMemcpyHostToDevice, stream));
+            if (sweeps_this_round != schedule_sweeps) {
+                uploadConstantBetaSchedule(d_pt_schedule, betas, num_replicas, sweeps_this_round,
+                                           stream);
+                schedule_sweeps = sweeps_this_round;
             }
 
             daUpdateDenseKernel<FloatT>
@@ -633,6 +610,13 @@ void pt_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_
         }
 
         // ---- End-of-run: find best solution across all replicas ----
+        // Recompute energies from the final spins: the incrementally tracked
+        // values drift by rounding over long runs and would otherwise be both
+        // the reported energy and the best-replica criterion.
+        computeEnergyKernel<FloatT>
+            <<<num_replicas, threads_for_energy, threads_for_energy * sizeof(FloatT), stream>>>(
+                d_spins, d_h, d_J, d_energies, n_spins, num_replicas);
+        CUDA_CHECK_LAST_ERROR();
         CUDA_CHECK(cudaStreamSynchronize(stream));
         {
             std::vector<FloatT> h_energies(num_replicas);
@@ -741,19 +725,13 @@ void pt_sample_sparse_gpu(const FloatT* h, const int* row_offsets, const int* co
     CUDA_CHECK(cudaMemcpyAsync(d_betas_dev, betas, num_replicas * sizeof(FloatT),
                                cudaMemcpyHostToDevice, stream));
 
-    // Build PT schedule
-    std::vector<FloatT> pt_schedule;
-    buildConstantBetaSchedule(betas, num_replicas, exchange_interval, pt_schedule);
-    CUDA_CHECK(
-        cudaMemcpyAsync(d_pt_schedule, pt_schedule.data(),
-                        static_cast<size_t>(num_replicas) * exchange_interval * sizeof(FloatT),
-                        cudaMemcpyHostToDevice, stream));
-
     // Kernel params
     const int threads_for_replica_kernels = choose_threads_for_1d(prop, 256);
     const int grid_size_replicas =
         (num_replicas + threads_for_replica_kernels - 1) / threads_for_replica_kernels;
 
+    // Round length the device schedule is currently laid out for (0 = not uploaded).
+    int schedule_sweeps = 0;
     for (int read = 0; read < num_reads; read++) {
         uint64_t actual_seed = generate_pt_actual_seed(seed, read);
         uint64_t exchange_seed = generate_pt_exchange_seed(seed, read);
@@ -791,13 +769,10 @@ void pt_sample_sparse_gpu(const FloatT* h, const int* row_offsets, const int* co
         while (sweeps_done < num_sweeps) {
             const int sweeps_this_round = std::min(exchange_interval, num_sweeps - sweeps_done);
 
-            if (sweeps_this_round < exchange_interval) {
-                std::vector<FloatT> partial_schedule;
-                buildConstantBetaSchedule(betas, num_replicas, sweeps_this_round, partial_schedule);
-                CUDA_CHECK(cudaMemcpyAsync(
-                    d_pt_schedule, partial_schedule.data(),
-                    static_cast<size_t>(num_replicas) * sweeps_this_round * sizeof(FloatT),
-                    cudaMemcpyHostToDevice, stream));
+            if (sweeps_this_round != schedule_sweeps) {
+                uploadConstantBetaSchedule(d_pt_schedule, betas, num_replicas, sweeps_this_round,
+                                           stream);
+                schedule_sweeps = sweeps_this_round;
             }
 
             daUpdateSparseKernel<FloatT>
@@ -819,6 +794,12 @@ void pt_sample_sparse_gpu(const FloatT* h, const int* row_offsets, const int* co
         }
 
         // ---- End-of-run: find best solution across all replicas ----
+        // Recompute energies from the final spins (see pt_sample_gpu).
+        computeEnergySparseKernel<FloatT>
+            <<<num_replicas, threads_for_energy, threads_for_energy * sizeof(FloatT), stream>>>(
+                d_spins, d_h, d_row_offsets, d_col_indices, d_values, d_energies, n_spins,
+                num_replicas);
+        CUDA_CHECK_LAST_ERROR();
         CUDA_CHECK(cudaStreamSynchronize(stream));
         {
             std::vector<FloatT> h_energies(num_replicas);

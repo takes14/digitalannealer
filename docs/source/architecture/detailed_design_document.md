@@ -121,7 +121,7 @@ Flow mirrors dense DA but uses CSR arrays and sparse kernels:
 PT is host-orchestrated in rounds (not a single full-run kernel):
 
 1. Allocate model + replica state buffers (`spins`, `delta_e`, `energies`, `replica_map`, RNG states, `d_pt_schedule`, persistent `d_offsets`).
-2. Build and upload constant schedule block for one interval: shape `[num_replicas * exchange_interval]`.
+2. Track the round length the device schedule `d_pt_schedule` is laid out for. The update kernel reads it as `betas[temp_idx * sweeps_this_round + s]`, so the constant per-replica block (shape `[num_replicas * sweeps_this_round]`) is uploaded before any round whose length differs from the current layout: the first round, a shorter final round, and the first round of the next read.
 3. For each read:
     - initialize exchange/selection RNG states,
     - reset `replica_map` to identity,
@@ -130,9 +130,8 @@ PT is host-orchestrated in rounds (not a single full-run kernel):
     - zero persistent offsets.
 4. While `sweeps_done < num_sweeps`:
     - run DA update kernel for `sweeps_this_round = min(exchange_interval, remaining)`,
-    - if final partial interval is shorter, rebuild/upload partial PT schedule,
     - attempt exchanges (even parity then odd parity) if more sweeps remain.
-5. End of read (GPU path): sync, copy replica energies to host, pick lowest-energy replica, copy only that sample to output. CPU fallback PT returns the final coldest-replica state.
+5. End of read (GPU path): recompute every replica energy from its final spins (the incrementally tracked values accumulate rounding error), sync, copy replica energies to host, pick lowest-energy replica, copy only that sample to output. CPU fallback PT returns the final coldest-replica state.
 
 ## 4.4 PT exchange statistics engines
 
