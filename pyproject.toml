@@ -42,7 +42,7 @@ docs = [
 ]
 lint = [
     "clang-format>=22.1.1",
-    "ruff>=0.15.6",
+    "ruff>=0.17.6",
     "ty>=0.0.23",
 ]
 test = [
