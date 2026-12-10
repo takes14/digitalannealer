@@ -1,5 +1,5 @@
-cmake_minimum_required(VERSION 3.18)
-project(digitalannealer LANGUAGES CXX CUDA)
+# Part of the top-level project, which sets up the CUDA toolchain (host compiler and
+# architectures) and the DA_* options; configure the repository root, not this directory.
 
 # C++ standard
 set(CMAKE_CXX_STANDARD 17)
@@ -11,23 +11,6 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 # Find packages
 find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
-
-# Build/performance tuning knobs (can be overridden with -D)
-if(NOT DEFINED DA_ENABLE_IPO)
-    option(DA_ENABLE_IPO "Enable C++ IPO/LTO for release builds when supported" ON)
-endif()
-if(NOT DEFINED DA_AUTO_DETECT_CUDA_ARCH)
-    option(
-        DA_AUTO_DETECT_CUDA_ARCH
-        "Detect CUDA compute capability via nvidia-smi when CMAKE_CUDA_ARCHITECTURES is unset"
-        ON
-    )
-endif()
-set(
-    DA_DEFAULT_CUDA_ARCHITECTURES "75;80;86;89;90"
-    CACHE STRING
-    "Fallback CUDA architectures when auto-detection is unavailable"
-)
 
 # Resolve pybind11 installed via Python package managers (e.g. uv/pip)
 if(NOT pybind11_DIR)
@@ -44,72 +27,6 @@ endif()
 
 find_package(pybind11 CONFIG REQUIRED)
 find_package(CUDAToolkit REQUIRED)
-
-# Resolve CUDA architectures.
-# We prefer runtime detection (nvidia-smi) because CMake's "native" can resolve to old
-# defaults depending on toolchain configuration.
-function(da_detect_cuda_architectures out_var)
-    if(NOT DA_AUTO_DETECT_CUDA_ARCH)
-        set(${out_var} "" PARENT_SCOPE)
-        return()
-    endif()
-
-    find_program(_da_nvidia_smi nvidia-smi)
-    if(NOT _da_nvidia_smi)
-        set(${out_var} "" PARENT_SCOPE)
-        return()
-    endif()
-
-    execute_process(
-        COMMAND "${_da_nvidia_smi}" --query-gpu=compute_cap --format=csv,noheader
-        OUTPUT_VARIABLE _da_compute_caps
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        RESULT_VARIABLE _da_compute_caps_result
-        ERROR_QUIET
-        TIMEOUT 10
-    )
-    if(NOT _da_compute_caps_result EQUAL 0 OR _da_compute_caps STREQUAL "")
-        set(${out_var} "" PARENT_SCOPE)
-        return()
-    endif()
-
-    string(REPLACE "\n" ";" _da_compute_caps_list "${_da_compute_caps}")
-    set(_da_detected_cuda_arches "")
-    foreach(_da_cap IN LISTS _da_compute_caps_list)
-        string(STRIP "${_da_cap}" _da_cap)
-        if(_da_cap MATCHES "^([0-9]+)\\.([0-9]+)$")
-            list(APPEND _da_detected_cuda_arches "${CMAKE_MATCH_1}${CMAKE_MATCH_2}")
-        endif()
-    endforeach()
-
-    list(REMOVE_DUPLICATES _da_detected_cuda_arches)
-    set(${out_var} "${_da_detected_cuda_arches}" PARENT_SCOPE)
-endfunction()
-
-set(_da_should_set_cuda_arches OFF)
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
-    set(_da_should_set_cuda_arches ON)
-elseif(CMAKE_CUDA_ARCHITECTURES STREQUAL "52")
-    # CMake/NVCC defaults can resolve to sm_52 on modern toolchains; override that default.
-    set(_da_should_set_cuda_arches ON)
-endif()
-
-if(_da_should_set_cuda_arches)
-    da_detect_cuda_architectures(_da_detected_cuda_arches)
-    if(_da_detected_cuda_arches)
-        set(CMAKE_CUDA_ARCHITECTURES "${_da_detected_cuda_arches}" CACHE STRING "" FORCE)
-        message(STATUS "Auto-detected CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}")
-    elseif(DA_DEFAULT_CUDA_ARCHITECTURES)
-        set(CMAKE_CUDA_ARCHITECTURES "${DA_DEFAULT_CUDA_ARCHITECTURES}" CACHE STRING "" FORCE)
-        message(STATUS "Using fallback CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}")
-    elseif(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
-        set(CMAKE_CUDA_ARCHITECTURES native CACHE STRING "" FORCE)
-        message(STATUS "Using CMAKE_CUDA_ARCHITECTURES=native")
-    else()
-        set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89 90 CACHE STRING "" FORCE)
-        message(STATUS "Using legacy CMAKE_CUDA_ARCHITECTURES=75;80;86;89;90")
-    endif()
-endif()
 
 # Enable IPO for the pybind11 module only when both C++ and CUDA toolchains support it.
 # _core links against da_kernels (CUDA device objects); if the CUDA linker path does not
@@ -128,6 +45,22 @@ if(DA_ENABLE_IPO)
     endif()
 endif()
 
+# Link exactly one CUDA runtime. CMake adds the runtime selected by
+# CMAKE_CUDA_RUNTIME_LIBRARY to CUDA links on its own, so linking CUDA::cudart (shared) as
+# well would put two runtimes in the module. Static (the default) also drops the
+# libcudart.so dependency, so the module loads wherever a recent enough driver is present.
+if(NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
+    set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
+endif()
+string(TOLOWER "${CMAKE_CUDA_RUNTIME_LIBRARY}" _da_cuda_runtime)
+if(_da_cuda_runtime STREQUAL "shared")
+    set(_da_cudart_target CUDA::cudart)
+elseif(_da_cuda_runtime STREQUAL "static")
+    set(_da_cudart_target CUDA::cudart_static)
+else()
+    set(_da_cudart_target "")
+endif()
+
 # Kernel library
 add_library(da_kernels STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/kernels/da_update_dense.cu
@@ -139,10 +72,17 @@ add_library(da_kernels STATIC
 target_include_directories(da_kernels PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
-target_link_libraries(da_kernels PUBLIC
-    CUDA::cudart
-    CUDA::curand
-)
+# Kernels use only the header-only cuRAND device API (curand_kernel.h): take its include
+# directories (math_libs/ in the NVIDIA HPC SDK) without linking libcurand. CUDA::curand
+# exists only when the library was found; the toolkit include directories suffice otherwise.
+if(TARGET CUDA::curand)
+    target_include_directories(da_kernels SYSTEM PUBLIC
+        $<TARGET_PROPERTY:CUDA::curand,INTERFACE_INCLUDE_DIRECTORIES>
+    )
+else()
+    target_include_directories(da_kernels SYSTEM PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
+endif()
+target_link_libraries(da_kernels PUBLIC ${_da_cudart_target})
 set_target_properties(da_kernels PROPERTIES
     CUDA_SEPARABLE_COMPILATION ON
     POSITION_INDEPENDENT_CODE ON
@@ -157,6 +97,14 @@ target_compile_options(da_kernels PRIVATE
 )
 
 # Python module
+# pybind11_add_module links pybind11::lto in Release unless CMAKE_INTERPROCEDURAL_OPTIMIZATION
+# is defined. Its interface flags also reach the nvcc device-link step, which turns
+# cmake_device_link.o into a GCC LTO object and leaves fatbinData undefined at import time.
+# Defining the variable keeps IPO under DA_ENABLE_IPO (the per-config property set below
+# takes precedence) while respecting an explicit -DCMAKE_INTERPROCEDURAL_OPTIMIZATION.
+if(NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
+endif()
 pybind11_add_module(_core
     ${CMAKE_CURRENT_SOURCE_DIR}/bindings/main.cpp
 )
@@ -165,8 +113,6 @@ target_include_directories(_core PRIVATE
 )
 target_link_libraries(_core PRIVATE
     da_kernels
-    CUDA::cudart
-    CUDA::curand
 )
 if(_da_enable_ipo_release)
     set_property(TARGET _core PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)

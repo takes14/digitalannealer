@@ -1,5 +1,7 @@
 """Tests for Digital Annealer samplers."""
 
+import importlib
+import importlib.util
 import inspect
 from typing import Any
 
@@ -1695,3 +1697,19 @@ class TestSampleSetMetadata:
         )
         assert "beta_adaptation_history" in result.info
         assert len(result.info["beta_adaptation_history"]) == 1
+
+
+class TestCudaBackendImport:
+    """The compiled extension must import whenever it has been built."""
+
+    def test_built_extension_imports(self):
+        """A built _core that fails to load must not be mistaken for a missing one.
+
+        Samplers fall back to the CPU on ImportError and CUDA tests skip when the
+        backend is unavailable, so a broken build would otherwise go unnoticed.
+        """
+        spec = importlib.util.find_spec("digitalannealer._core")
+        if spec is None:
+            pytest.skip("CUDA extension is not built")
+
+        importlib.import_module("digitalannealer._core")
