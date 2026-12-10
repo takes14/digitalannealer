@@ -607,11 +607,17 @@ class _PTCoreProblem:
             )
         return np.asarray(rates, dtype=np.float64)
 
+    def energy(self, spins):
+        s = spins.astype(np.float64)
+        return float(
+            self.h.astype(np.float64) @ s + 0.5 * s @ (self.J.astype(np.float64) @ s)
+        )
+
 
 @pytest.mark.parametrize("mode", ["dense", "sparse"])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 class TestPTCoreReads:
-    """GPU PT reads are independent of each other."""
+    """GPU PT reads are independent and report energies of their own samples."""
 
     pytestmark = SKIP_CUDA
 
@@ -644,6 +650,19 @@ class TestPTCoreReads:
         )
 
         np.testing.assert_allclose(both, (first + second) / 2, atol=1e-6)
+
+    def test_reported_energy_matches_returned_sample(self, mode, dtype):
+        """Final energies are recomputed from the spins rather than taken from the
+        running sum, so only one energy evaluation's rounding remains."""
+        problem = _PTCoreProblem(mode, dtype)
+        samples, energies = problem.sample(20000, 2, self.EXCHANGE_INTERVAL, self.SEED)
+
+        rtol = 1e-6 if dtype == np.float32 else 1e-12
+        for spins, energy in zip(samples, energies, strict=True):
+            expected = problem.energy(spins)
+            assert np.isclose(energy, expected, rtol=rtol, atol=1e-9), (
+                f"reported {energy} vs recomputed {expected}"
+            )
 
 
 class TestPTBenefitOverDA:

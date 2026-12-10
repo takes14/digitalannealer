@@ -131,7 +131,7 @@ PT is host-orchestrated in rounds (not a single full-run kernel):
 4. While `sweeps_done < num_sweeps`:
     - run DA update kernel for `sweeps_this_round = min(exchange_interval, remaining)`,
     - attempt exchanges (even parity then odd parity) if more sweeps remain.
-5. End of read (GPU path): sync, copy replica energies to host, pick lowest-energy replica, copy only that sample to output. CPU fallback PT returns the final coldest-replica state.
+5. End of read (GPU path): recompute every replica energy from its final spins (the incrementally tracked values accumulate rounding error), sync, copy replica energies to host, pick lowest-energy replica, copy only that sample to output. CPU fallback PT returns the final coldest-replica state.
 
 ## 4.4 PT exchange statistics engines
 

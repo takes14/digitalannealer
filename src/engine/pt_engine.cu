@@ -610,6 +610,13 @@ void pt_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_
         }
 
         // ---- End-of-run: find best solution across all replicas ----
+        // Recompute energies from the final spins: the incrementally tracked
+        // values drift by rounding over long runs and would otherwise be both
+        // the reported energy and the best-replica criterion.
+        computeEnergyKernel<FloatT>
+            <<<num_replicas, threads_for_energy, threads_for_energy * sizeof(FloatT), stream>>>(
+                d_spins, d_h, d_J, d_energies, n_spins, num_replicas);
+        CUDA_CHECK_LAST_ERROR();
         CUDA_CHECK(cudaStreamSynchronize(stream));
         {
             std::vector<FloatT> h_energies(num_replicas);
@@ -787,6 +794,12 @@ void pt_sample_sparse_gpu(const FloatT* h, const int* row_offsets, const int* co
         }
 
         // ---- End-of-run: find best solution across all replicas ----
+        // Recompute energies from the final spins (see pt_sample_gpu).
+        computeEnergySparseKernel<FloatT>
+            <<<num_replicas, threads_for_energy, threads_for_energy * sizeof(FloatT), stream>>>(
+                d_spins, d_h, d_row_offsets, d_col_indices, d_values, d_energies, n_spins,
+                num_replicas);
+        CUDA_CHECK_LAST_ERROR();
         CUDA_CHECK(cudaStreamSynchronize(stream));
         {
             std::vector<FloatT> h_energies(num_replicas);
