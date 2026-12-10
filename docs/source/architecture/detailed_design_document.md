@@ -97,16 +97,15 @@ All heavy calls run under `py::gil_scoped_release`.
 Per call:
 
 1. Cache device properties.
-2. Select dense strategy (`selectDenseDAStrategy`): SMR eligibility + pool size estimate.
+2. Select dense strategy (`selectDenseDAStrategy`): pool size estimate.
 3. Apply alignment overhead (`addPoolAlignmentOverhead`) and validate VRAM (`validateAvailableVram`).
 4. Allocate a single `DeviceMemoryPool`.
 5. Async-copy `h`, `J`, `beta_schedule` to device.
-6. Initialize per-replica selection RNG (`initRngStates`).
-7. Initialize spins (`initSpinsKernel`, Philox).
-8. Compute initial `delta_e` (`computeInitialDeltaEKernel`).
-9. Launch **one** `daUpdateDenseKernel` for the full DA schedule (`num_sweeps`).
-10. Compute final energies (`computeEnergyKernel`).
-11. Async-copy samples/energies back, then one stream sync.
+6. Initialize spins (`initSpinsKernel`, Philox).
+7. Compute initial `delta_e` (`launchInitialDeltaE`).
+8. Launch **one** dense update (`launchDenseUpdate`) for the full DA schedule (`num_sweeps`); `makeDenseKernelLaunchConfig` picks the register-resident or generic kernel (section 5.2).
+9. Compute final energies (`launchDenseEnergy`).
+10. Async-copy samples/energies back, then one stream sync.
 
 ## 4.2 DA sparse engine (`da_sample_sparse_gpu`)
 
@@ -123,7 +122,7 @@ PT is host-orchestrated in rounds (not a single full-run kernel):
 1. Allocate model + replica state buffers (`spins`, `delta_e`, `energies`, `replica_map`, RNG states, `d_pt_schedule`, persistent `d_offsets`).
 2. Track the round length the device schedule `d_pt_schedule` is laid out for. The update kernel reads it as `betas[temp_idx * sweeps_this_round + s]`, so the constant per-replica block (shape `[num_replicas * sweeps_this_round]`) is uploaded before any round whose length differs from the current layout: the first round, a shorter final round, and the first round of the next read.
 3. For each read:
-    - initialize exchange/selection RNG states,
+    - initialize exchange RNG states (and selection RNG states in sparse mode),
     - reset `replica_map` to identity,
     - initialize spins and initial `delta_e`,
     - compute initial energies once,
@@ -146,27 +145,27 @@ PT is host-orchestrated in rounds (not a single full-run kernel):
 
 ## 5.1 Common initialization kernels
 
-- `initRngStates`: initializes small per-replica `curandState` arrays (selection/exchange RNG).
+- `initRngStates`: initializes small per-replica `curandState` arrays (PT exchange RNG; sparse selection RNG).
 - `initSpinsKernel`: stateless Philox-based spin initialization (`±1`).
+- `computeInitialDeltaEKernel` (via `launchInitialDeltaE`): one warp per row reads `J[i][·]` contiguously and reduces with shuffles, looping over replicas so the row is reused from cache.
+- `computeEnergyKernel` (via `launchDenseEnergy`): one block per replica, one warp per row over the upper triangle, reduced in a fixed order (deterministic).
 
-## 5.2 Dense DA update (`daUpdateDenseKernel`)
+## 5.2 Dense DA update (`launchDenseUpdate`)
 
-- Grid mapping: one block per temperature index (`blockIdx.x`), threads sweep over spins (`threadIdx.x` stride).
-- Supports two data paths:
-    - **SMR path**: spins + `delta_e` in shared memory,
-    - **non-SMR path**: spins + `delta_e` in global memory.
+- Grid mapping: one block per temperature index (`blockIdx.x`); thread `tid` owns spins `i = tid + k * blockDim.x`.
+- Two kernels implement the same transition:
+    - **`daUpdateDenseRegKernel<FloatT, K>`** (N ≤ K_max × 1024; K_max = 16 for float, 8 for double): ΔE, spin signs (a bitmask), the dynamic offset and the running energy live in registers. `selectDenseRegK` prefers blocks of at most 256 threads with K ≤ 4 (float) / 2 (double), otherwise the smallest K that fits 1024 threads.
+    - **`daUpdateDenseKernel<FloatT>`** (larger N): spins + `delta_e` in global memory. A shared-memory-resident layout would need at least 5 bytes per spin, which exceeds the 48 KB per-block limit at every size that reaches this kernel.
 - Per sweep:
-    1. Compute candidates where `delta_e - offset <= -log(r)/beta` (`r` from Philox).
-    2. Count candidates in parallel.
-    3. If candidates exist, select one uniformly:
-        - thread-count prefix sum via warp-shuffle helper,
-        - thread 0 picks target with `curand_uniform`,
-        - thread 0 replays Philox for owning thread’s stripe to locate exact spin index.
-    4. On accepted flip:
-        - reset offset to 0,
-        - update running energy when tracking is enabled,
-        - flip spin and apply differential `delta_e` update.
-    5. If no flip, increase offset by `offset_delta`.
+    1. Compute candidates where `delta_e - offset <= -log(r)/beta` (`r` from stateless Philox; one Philox block serves 4 float / 2 double draws).
+    2. Block exclusive scan of per-thread candidate counts with a single barrier (warp shuffles; every warp rescans the warp totals).
+    3. If candidates exist, select one uniformly: `target = floor(x * total / 2^32)` with `x` a Philox word in a separate selection stream (precomputed by thread 0 one sweep ahead). The thread whose prefix range contains `target` locates its candidate (register bitmask, or a replay of its own draws in the generic kernel) and flips it.
+    4. After a second barrier, every thread:
+        - resets offset to 0,
+        - updates running energy when tracking is enabled,
+        - applies the differential `delta_e` update from row `J[selected]`.
+    5. If no flip, increase offset by `offset_delta` (the sweep costs one barrier).
+- No RNG state is stored; candidate enumeration order does not affect the uniform choice, so the transition probabilities equal the parallel-trial DA of Aramon et al. (2019).
 - Optional PT-specific state:
     - `replica_map` maps temperature slot to physical replica,
     - `sweep_offset` preserves Philox counter continuity across relaunches,
@@ -203,7 +202,7 @@ PT is host-orchestrated in rounds (not a single full-run kernel):
 ## 6. Dense/Sparse Handling and Limits
 
 - Python chooses dense vs sparse via `sparse` argument.
-- Dense kernels internally auto-select SMR eligibility (`canUseDenseSMR`) per device shared-memory limit.
+- Dense kernels auto-select the register-resident kernel by problem size (`selectDenseRegK`); larger problems use the generic global-memory kernel. `launchDenseUpdate` rejects a block size that is not a multiple of 32 in [32, 1024] or a register K that does not cover N.
 - Sparse kernels require shared-memory fit from `validateSparseSharedMemory`.
     - If not fit, engine throws runtime error.
     - There is **no automatic GPU dense fallback** when sparse mode exceeds shared-memory capacity.
@@ -236,7 +235,7 @@ PT is host-orchestrated in rounds (not a single full-run kernel):
 - PT per-read seeds:
     - `generate_pt_actual_seed(seed, read, ...)`,
     - `generate_pt_exchange_seed(seed, read, ...)`.
-- Selection RNG stream uses `actual_seed ^ kSelectionSeedSalt`.
+- Sparse selection RNG stream uses `actual_seed ^ kSelectionSeedSalt`; dense kernels draw the selection from the `actual_seed` Philox key under a separate counter tag (`PhiloxTag::DenseSelection`).
 
 ## 7.4 CUDA error propagation
 

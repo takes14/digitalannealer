@@ -5,7 +5,7 @@
  * Changes from original:
  * - DeviceMemoryPool (RAII) replaces 11+ individual cudaMalloc/Free calls
  * - Philox stateless RNG eliminates d_rng_states (saves 48 × M × N bytes VRAM)
- * - MemoryConfig-driven dense SMR selection
+ * - Dense update dispatch: register-resident kernel by size, generic otherwise
  * - initSpinsKernel uses Philox (no rng_states param)
  */
 
@@ -160,8 +160,7 @@ void pt_exchange_stats_gpu(const FloatT* h, const FloatT* J, const FloatT* betas
                            int num_replicas, int num_sweeps, int num_reads, int exchange_interval,
                            FloatT offset_delta, int64_t seed, FloatT* out_acceptance) {
     const cudaDeviceProp& prop = getCachedDeviceProperties();
-    MemoryConfig cfg = selectDensePTStrategy<FloatT>(n_spins, num_replicas, exchange_interval,
-                                                     prop.sharedMemPerBlock);
+    MemoryConfig cfg = selectDensePTStrategy<FloatT>(n_spins, num_replicas, exchange_interval);
 
     const int num_pairs = num_replicas - 1;
     // Extra VRAM for stats arrays
@@ -179,7 +178,6 @@ void pt_exchange_stats_gpu(const FloatT* h, const FloatT* J, const FloatT* betas
     FloatT* d_betas = pool.allocate<FloatT>(num_replicas);
     int8_t* d_spins = pool.allocate<int8_t>(static_cast<size_t>(num_replicas) * n_spins);
     FloatT* d_delta_e = pool.allocate<FloatT>(static_cast<size_t>(num_replicas) * n_spins);
-    curandState* d_selection_rng = pool.allocate<curandState>(num_replicas);
     FloatT* d_energies = pool.allocate<FloatT>(num_replicas);
     int* d_replica_map = pool.allocate<int>(num_replicas);
     curandState* d_exchange_rng = pool.allocate<curandState>(num_replicas);
@@ -204,10 +202,7 @@ void pt_exchange_stats_gpu(const FloatT* h, const FloatT* J, const FloatT* betas
 
     // Kernel params
     const int threads_for_replica_kernels = choose_threads_for_1d(prop, 256);
-    const DenseKernelLaunchConfig dense_launch =
-        makeDenseKernelLaunchConfig<FloatT>(prop, n_spins, cfg.use_dense_smr);
-    const int threads_for_energy =
-        select_power_of_two_threads(n_spins, choose_threads_for_1d(prop, 256));
+    const DenseKernelLaunchConfig dense_launch = makeDenseKernelLaunchConfig<FloatT>(prop, n_spins);
     const int grid_size_replicas =
         (num_replicas + threads_for_replica_kernels - 1) / threads_for_replica_kernels;
 
@@ -221,12 +216,9 @@ void pt_exchange_stats_gpu(const FloatT* h, const FloatT* J, const FloatT* betas
     for (int read = 0; read < num_reads; read++) {
         uint64_t actual_seed = generate_pt_actual_seed(seed, read);
         uint64_t exchange_seed = generate_pt_exchange_seed(seed, read);
-        uint64_t selection_seed = actual_seed ^ kSelectionSeedSalt;
 
         initRngStates<<<grid_size_replicas, threads_for_replica_kernels, 0, stream>>>(
             d_exchange_rng, num_replicas, exchange_seed);
-        initRngStates<<<grid_size_replicas, threads_for_replica_kernels, 0, stream>>>(
-            d_selection_rng, num_replicas, selection_seed);
         CUDA_CHECK_LAST_ERROR();
 
         initReplicaMapKernel<<<grid_size_replicas, threads_for_replica_kernels, 0, stream>>>(
@@ -237,14 +229,9 @@ void pt_exchange_stats_gpu(const FloatT* h, const FloatT* J, const FloatT* betas
             d_spins, n_spins, num_replicas, actual_seed);
         CUDA_CHECK_LAST_ERROR();
 
-        computeInitialDeltaEKernel<FloatT><<<num_replicas, dense_launch.init_threads, 0, stream>>>(
-            d_spins, d_h, d_J, d_delta_e, n_spins, num_replicas);
-        CUDA_CHECK_LAST_ERROR();
+        launchInitialDeltaE<FloatT>(d_spins, d_h, d_J, d_delta_e, n_spins, num_replicas, stream);
 
-        computeEnergyKernel<FloatT>
-            <<<num_replicas, threads_for_energy, threads_for_energy * sizeof(FloatT), stream>>>(
-                d_spins, d_h, d_J, d_energies, n_spins, num_replicas);
-        CUDA_CHECK_LAST_ERROR();
+        launchDenseEnergy<FloatT>(d_spins, d_h, d_J, d_energies, n_spins, num_replicas, stream);
 
         CUDA_CHECK(cudaMemsetAsync(d_offsets, 0, num_replicas * sizeof(FloatT), stream));
 
@@ -259,13 +246,22 @@ void pt_exchange_stats_gpu(const FloatT* h, const FloatT* J, const FloatT* betas
                 schedule_sweeps = sweeps_this_round;
             }
 
-            daUpdateDenseKernel<FloatT>
-                <<<num_replicas, dense_launch.update_threads, dense_launch.update_shared_mem_bytes,
-                   stream>>>(d_spins, d_delta_e, d_selection_rng, d_h, d_J, d_pt_schedule,
-                             offset_delta, n_spins, sweeps_this_round,
-                             /*per_replica_schedule=*/true, d_replica_map, actual_seed,
-                             cfg.use_dense_smr, d_energies, sweeps_done, d_offsets);
-            CUDA_CHECK_LAST_ERROR();
+            DenseUpdateParams<FloatT> update;
+            update.spins = d_spins;
+            update.delta_e = d_delta_e;
+            update.J = d_J;
+            update.betas = d_pt_schedule;
+            update.offset_delta = offset_delta;
+            update.n_spins = n_spins;
+            update.num_sweeps = sweeps_this_round;
+            update.per_replica_schedule = true;
+            update.replica_map = d_replica_map;
+            update.rng_seed = actual_seed;
+            update.energies = d_energies;
+            update.sweep_offset = static_cast<unsigned int>(sweeps_done);
+            update.offsets = d_offsets;
+            launchDenseUpdate<FloatT>(update, num_replicas, dense_launch.update_threads,
+                                      dense_launch.reg_k, stream);
 
             sweeps_done += sweeps_this_round;
 
@@ -468,7 +464,7 @@ void pt_exchange_stats_sparse_gpu(const FloatT* h, const int* row_offsets, const
  *  1. RNG and replica-map initialisation.
  *  2. Spin and initial ΔE initialisation.
  *  3. Initial energy computation (for incremental tracking).
- *  4. Sweep loop: daUpdateDenseKernel → ptExchangeKernel (every exchange_interval).
+ *  4. Sweep loop: launchDenseUpdate → ptExchangeKernel (every exchange_interval).
  *  5. Host-side best-replica selection and result copy.
  *
  * @tparam FloatT            float or double
@@ -495,8 +491,7 @@ void pt_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_
     const cudaDeviceProp& prop = getCachedDeviceProperties();
 
     // ---- Memory strategy ----
-    MemoryConfig cfg = selectDensePTStrategy<FloatT>(n_spins, num_replicas, exchange_interval,
-                                                     prop.sharedMemPerBlock);
+    MemoryConfig cfg = selectDensePTStrategy<FloatT>(n_spins, num_replicas, exchange_interval);
     const size_t required_pool_bytes =
         addPoolAlignmentOverhead(cfg.total_pool_bytes, kDensePTAllocCount);
 
@@ -511,7 +506,6 @@ void pt_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_
     FloatT* d_betas = pool.allocate<FloatT>(num_replicas);
     int8_t* d_spins = pool.allocate<int8_t>(static_cast<size_t>(num_replicas) * n_spins);
     FloatT* d_delta_e = pool.allocate<FloatT>(static_cast<size_t>(num_replicas) * n_spins);
-    curandState* d_selection_rng = pool.allocate<curandState>(num_replicas);
     FloatT* d_energies = pool.allocate<FloatT>(num_replicas);
     int* d_replica_map = pool.allocate<int>(num_replicas);
     curandState* d_exchange_rng = pool.allocate<curandState>(num_replicas);
@@ -531,14 +525,8 @@ void pt_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_
 
     // ---- Pre-compute kernel params ----
     const int threads_for_replica_kernels = choose_threads_for_1d(prop, 256);
-    const DenseKernelLaunchConfig dense_launch =
-        makeDenseKernelLaunchConfig<FloatT>(prop, n_spins, cfg.use_dense_smr);
+    const DenseKernelLaunchConfig dense_launch = makeDenseKernelLaunchConfig<FloatT>(prop, n_spins);
 
-    // Validate shared memory against the actual warp-aligned launch configuration
-    validateDenseSharedMemory(dense_launch.update_shared_mem_bytes, prop.sharedMemPerBlock);
-
-    const int threads_for_energy =
-        select_power_of_two_threads(n_spins, choose_threads_for_1d(prop, 256));
     const int grid_size_replicas =
         (num_replicas + threads_for_replica_kernels - 1) / threads_for_replica_kernels;
 
@@ -548,13 +536,10 @@ void pt_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_
     for (int read = 0; read < num_reads; read++) {
         uint64_t actual_seed = generate_pt_actual_seed(seed, read);
         uint64_t exchange_seed = generate_pt_exchange_seed(seed, read);
-        uint64_t selection_seed = actual_seed ^ kSelectionSeedSalt;
 
-        // Init exchange & selection RNG (small: num_replicas each)
+        // Init exchange RNG (small: num_replicas states)
         initRngStates<<<grid_size_replicas, threads_for_replica_kernels, 0, stream>>>(
             d_exchange_rng, num_replicas, exchange_seed);
-        initRngStates<<<grid_size_replicas, threads_for_replica_kernels, 0, stream>>>(
-            d_selection_rng, num_replicas, selection_seed);
         CUDA_CHECK_LAST_ERROR();
 
         // Init replica map
@@ -568,15 +553,10 @@ void pt_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_
         CUDA_CHECK_LAST_ERROR();
 
         // Compute initial delta_E
-        computeInitialDeltaEKernel<FloatT><<<num_replicas, dense_launch.init_threads, 0, stream>>>(
-            d_spins, d_h, d_J, d_delta_e, n_spins, num_replicas);
-        CUDA_CHECK_LAST_ERROR();
+        launchInitialDeltaE<FloatT>(d_spins, d_h, d_J, d_delta_e, n_spins, num_replicas, stream);
 
         // Compute initial energies (one-time O(N²) — needed for incremental tracking)
-        computeEnergyKernel<FloatT>
-            <<<num_replicas, threads_for_energy, threads_for_energy * sizeof(FloatT), stream>>>(
-                d_spins, d_h, d_J, d_energies, n_spins, num_replicas);
-        CUDA_CHECK_LAST_ERROR();
+        launchDenseEnergy<FloatT>(d_spins, d_h, d_J, d_energies, n_spins, num_replicas, stream);
 
         // Zero-init persistent dynamic offsets for this read
         CUDA_CHECK(cudaMemsetAsync(d_offsets, 0, num_replicas * sizeof(FloatT), stream));
@@ -592,13 +572,22 @@ void pt_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_
                 schedule_sweeps = sweeps_this_round;
             }
 
-            daUpdateDenseKernel<FloatT>
-                <<<num_replicas, dense_launch.update_threads, dense_launch.update_shared_mem_bytes,
-                   stream>>>(d_spins, d_delta_e, d_selection_rng, d_h, d_J, d_pt_schedule,
-                             offset_delta, n_spins, sweeps_this_round,
-                             /*per_replica_schedule=*/true, d_replica_map, actual_seed,
-                             cfg.use_dense_smr, d_energies, sweeps_done, d_offsets);
-            CUDA_CHECK_LAST_ERROR();
+            DenseUpdateParams<FloatT> update;
+            update.spins = d_spins;
+            update.delta_e = d_delta_e;
+            update.J = d_J;
+            update.betas = d_pt_schedule;
+            update.offset_delta = offset_delta;
+            update.n_spins = n_spins;
+            update.num_sweeps = sweeps_this_round;
+            update.per_replica_schedule = true;
+            update.replica_map = d_replica_map;
+            update.rng_seed = actual_seed;
+            update.energies = d_energies;
+            update.sweep_offset = static_cast<unsigned int>(sweeps_done);
+            update.offsets = d_offsets;
+            launchDenseUpdate<FloatT>(update, num_replicas, dense_launch.update_threads,
+                                      dense_launch.reg_k, stream);
 
             sweeps_done += sweeps_this_round;
 
@@ -613,10 +602,7 @@ void pt_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_
         // Recompute energies from the final spins: the incrementally tracked
         // values drift by rounding over long runs and would otherwise be both
         // the reported energy and the best-replica criterion.
-        computeEnergyKernel<FloatT>
-            <<<num_replicas, threads_for_energy, threads_for_energy * sizeof(FloatT), stream>>>(
-                d_spins, d_h, d_J, d_energies, n_spins, num_replicas);
-        CUDA_CHECK_LAST_ERROR();
+        launchDenseEnergy<FloatT>(d_spins, d_h, d_J, d_energies, n_spins, num_replicas, stream);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         {
             std::vector<FloatT> h_energies(num_replicas);

@@ -5,7 +5,7 @@
  * Changes from original:
  * - DeviceMemoryPool (single cudaMalloc) replaces 8 individual allocations
  * - Philox stateless RNG eliminates d_rng_states (saves 48 × M × N bytes)
- * - MemoryConfig-driven SMR selection for dense kernel
+ * - Dense update dispatch: register-resident kernel by size, generic otherwise
  * - RAII cleanup via pool destructor
  * - Async memcpy + single-stream pipeline — no mid-setup syncs
  * - Cached device properties to avoid repeated driver queries
@@ -41,12 +41,12 @@ namespace digitalannealer {
  * a single kernel launch, then copies results back to host.
  *
  * Pipeline (all ops on the same CUDA stream, single cudaStreamSynchronize):
- *  1. VRAM pre-check and strategy selection (SMR vs. global-memory path).
+ *  1. VRAM pre-check and launch shape (register-resident K or generic kernel).
  *  2. Pool allocation and async host→device copies of h, J, beta_schedule.
  *  3. Philox-based spin initialisation (initSpinsKernel).
- *  4. Initial ΔE computation (computeInitialDeltaEKernel).
- *  5. Main annealing loop (daUpdateDenseKernel).
- *  6. Final energy computation (computeEnergyKernel).
+ *  4. Initial ΔE computation (launchInitialDeltaE).
+ *  5. Main annealing loop (launchDenseUpdate: register-resident or generic kernel).
+ *  6. Final energy computation (launchDenseEnergy).
  *  7. Async device→host copies of samples and energies.
  *
  * @tparam FloatT         float or double
@@ -71,8 +71,7 @@ void da_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* beta_schedule
     const cudaDeviceProp& prop = getCachedDeviceProperties();
 
     // ---- Memory strategy ----
-    MemoryConfig cfg =
-        selectDenseDAStrategy<FloatT>(n_spins, num_reads, num_sweeps, prop.sharedMemPerBlock);
+    MemoryConfig cfg = selectDenseDAStrategy<FloatT>(n_spins, num_reads, num_sweeps);
     const size_t required_pool_bytes =
         addPoolAlignmentOverhead(cfg.total_pool_bytes, kDenseDAAllocCount);
 
@@ -90,9 +89,8 @@ void da_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* beta_schedule
     FloatT* d_betas = pool.allocate<FloatT>(num_sweeps);
     int8_t* d_spins = pool.allocate<int8_t>(static_cast<size_t>(num_reads) * n_spins);
     FloatT* d_delta_e = pool.allocate<FloatT>(static_cast<size_t>(num_reads) * n_spins);
-    curandState* d_selection_rng = pool.allocate<curandState>(num_reads);
     FloatT* d_energies = pool.allocate<FloatT>(num_reads);
-    // NOTE: d_rng_states is gone — Philox RNG is stateless
+    // No RNG state: acceptance and selection draws are stateless Philox.
 
     // ---- Async copy model to device (ordered within stream) ----
     const size_t h_bytes = static_cast<size_t>(n_spins) * sizeof(FloatT);
@@ -107,21 +105,9 @@ void da_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* beta_schedule
 
     // ---- Seed resolution ----
     const uint64_t actual_seed = resolve_seed(seed);
-    const uint64_t selection_seed = actual_seed ^ kSelectionSeedSalt;
-
-    // ---- Initialize selection RNG states (small: num_reads only) ----
-    const int selection_threads = choose_threads_for_1d(prop, 256);
-    const int selection_grid = (num_reads + selection_threads - 1) / selection_threads;
-    initRngStates<<<selection_grid, selection_threads, 0, stream>>>(d_selection_rng, num_reads,
-                                                                    selection_seed);
-    CUDA_CHECK_LAST_ERROR();
 
     // ---- Initialize spins (Philox-based — no rng_states needed) ----
-    const DenseKernelLaunchConfig dense_launch =
-        makeDenseKernelLaunchConfig<FloatT>(prop, n_spins, cfg.use_dense_smr);
-
-    // Validate shared memory against the actual warp-aligned launch configuration
-    validateDenseSharedMemory(dense_launch.update_shared_mem_bytes, prop.sharedMemPerBlock);
+    const DenseKernelLaunchConfig dense_launch = makeDenseKernelLaunchConfig<FloatT>(prop, n_spins);
 
     initSpinsKernel<<<num_reads, dense_launch.init_threads, 0, stream>>>(d_spins, n_spins,
                                                                          num_reads, actual_seed);
@@ -129,27 +115,23 @@ void da_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* beta_schedule
 
     // ---- Compute initial delta_E ----
     // All previous ops are on the same stream → ordered, no explicit sync needed.
-    computeInitialDeltaEKernel<FloatT><<<num_reads, dense_launch.init_threads, 0, stream>>>(
-        d_spins, d_h, d_J, d_delta_e, n_spins, num_reads);
-    CUDA_CHECK_LAST_ERROR();
+    launchInitialDeltaE<FloatT>(d_spins, d_h, d_J, d_delta_e, n_spins, num_reads, stream);
 
     // ---- Run annealing ----
-    daUpdateDenseKernel<FloatT>
-        <<<num_reads, dense_launch.update_threads, dense_launch.update_shared_mem_bytes, stream>>>(
-            d_spins, d_delta_e, d_selection_rng, d_h, d_J, d_betas, offset_delta, n_spins,
-            num_sweeps,
-            /*per_replica_schedule=*/false, /*replica_map=*/nullptr, actual_seed, cfg.use_dense_smr,
-            /*energies=*/nullptr,
-            /*sweep_offset=*/0, /*offsets=*/nullptr);
-    CUDA_CHECK_LAST_ERROR();
+    DenseUpdateParams<FloatT> update;
+    update.spins = d_spins;
+    update.delta_e = d_delta_e;
+    update.J = d_J;
+    update.betas = d_betas;
+    update.offset_delta = offset_delta;
+    update.n_spins = n_spins;
+    update.num_sweeps = num_sweeps;
+    update.rng_seed = actual_seed;
+    launchDenseUpdate<FloatT>(update, num_reads, dense_launch.update_threads, dense_launch.reg_k,
+                              stream);
 
     // ---- Compute final energies ----
-    const int threads_for_energy =
-        select_power_of_two_threads(n_spins, choose_threads_for_1d(prop, 256));
-    computeEnergyKernel<FloatT>
-        <<<num_reads, threads_for_energy, threads_for_energy * sizeof(FloatT), stream>>>(
-            d_spins, d_h, d_J, d_energies, n_spins, num_reads);
-    CUDA_CHECK_LAST_ERROR();
+    launchDenseEnergy<FloatT>(d_spins, d_h, d_J, d_energies, n_spins, num_reads, stream);
 
     // ---- Copy results (async, still on same stream → ordered after kernels) ----
     const size_t spin_bytes =

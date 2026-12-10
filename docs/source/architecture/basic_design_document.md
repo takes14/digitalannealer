@@ -140,21 +140,21 @@ The backend is split into bindings, engine orchestration, and kernel compute lay
 - **Core orchestration files:**
     - `da_engine.cu`: dense/sparse DA entry points (`da_sample_gpu`, `da_sample_sparse_gpu`)
     - `pt_engine.cu`: dense/sparse PT entry points and GPU exchange-stat collection
-    - `memory_strategy.h`: VRAM estimation, dense SMR selection, sparse shared-memory validation
+    - `memory_strategy.h`: VRAM estimation, dense kernel launch shape, sparse shared-memory validation
     - `seed_constants.h`: seed resolution and independent PT/selection/exchange seed derivation
 
 - **Memory strategy (current behavior):**
     - Estimates required VRAM (`estimateVramDenseDA/PT`, `estimateVramSparseDA/PT`).
     - Adds pool alignment overhead for conservative checks.
     - Applies safety margin (`kVramSafetyMargin = 0.9`) before launch.
-    - Dense mode decides SMR usage via `canUseDenseSMR(...)` at runtime.
+    - Dense mode picks the register-resident update kernel by problem size (`selectDenseRegK(...)`); larger problems use the generic global-memory kernel. Dense kernels need no dynamic shared memory.
     - Sparse mode requires `validateSparseSharedMemory(...)`; oversized cases fail early.
 
 - **DA execution flow (dense/sparse):**
     1. Host-side memory strategy + VRAM validation.
     2. Single contiguous `DeviceMemoryPool` allocation.
     3. Async upload of model/schedule data.
-    4. Initialize per-replica selection RNG states and initial spins.
+    4. Initialize spins (and per-replica selection RNG states in sparse mode).
     5. Compute initial ΔE.
     6. Launch DA update kernel; for standard DA this kernel runs the full `num_sweeps` loop.
     7. Compute final energies and async copy results to host.
@@ -172,11 +172,10 @@ The backend is split into bindings, engine orchestration, and kernel compute lay
 
 - **Purpose:** Raw CUDA computation.
 - **`da_update_dense.cu`:**
-    - Dense DA update kernel with two internal paths:
-        - SMR path (when dense shared-memory footprint fits)
-        - Global-memory path for larger instances
-    - Uses stateless Philox RNG for per-spin acceptance thresholds.
-    - Uses per-replica `curandState` for uniform candidate selection among accepted spins.
+    - Dense DA update with two kernels:
+        - Register-resident kernel (per-spin state in registers; N ≤ 16384 for float, 8192 for double)
+        - Generic global-memory kernel for larger instances
+    - Uses stateless Philox RNG for per-spin acceptance thresholds and for uniform candidate selection among accepted spins (no RNG state).
     - Maintains dynamic offset behavior (increase on rejection, reset on accepted flip).
     - Updates ΔE differentially after spin flips.
 

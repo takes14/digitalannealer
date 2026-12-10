@@ -112,7 +112,7 @@ The primary execution path runs annealing and (for PT) replica exchange on GPU. 
     - Insufficient memory raises `RuntimeError` before heavy kernel execution.
 - **Shared-memory constraints:**
     - Sparse kernels require SMR shared memory to fit per block; otherwise raise `RuntimeError`.
-    - Dense kernel may switch internally between SMR and global-memory paths based on device limits.
+    - Dense kernels use registers or global memory for per-spin state and need no dynamic shared memory.
 - **Determinism:**
     - Fixed seeds produce deterministic runs for both DA and PT paths.
     - `seed=None` uses non-deterministic seed resolution.
