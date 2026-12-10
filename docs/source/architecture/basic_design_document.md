@@ -163,7 +163,7 @@ The backend is split into bindings, engine orchestration, and kernel compute lay
     1. Allocate PT-specific buffers (`replica_map`, exchange RNG, per-interval schedule buffer, persistent offsets).
     2. Initialize replica map to identity and per-read RNG streams.
     3. Run sweeps in `exchange_interval` chunks:
-        - Launch DA update kernel on all replicas for `sweeps_this_round`
+        - Launch DA update kernel on all replicas for `sweeps_this_round` (the per-round schedule is re-uploaded whenever the round length changes, including at the start of each read)
         - Launch even/odd parity exchange kernels (`ptExchangeKernel`)
     4. Exchanges swap indices in `replica_map` (zero-copy replica swap).
     5. At read end (GPU path), copy the lowest-energy replica sample to output. In CPU fallback PT, the returned state is the final coldest replica.

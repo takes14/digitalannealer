@@ -561,6 +561,91 @@ class TestPTDASamplerSparse:
             assert dict(s1) == dict(s2)
 
 
+class _PTCoreProblem:
+    """A random Ising problem with dense and sparse `_core` PT entry points.
+
+    Calls `_core` directly so per-read seeds are exactly seed + read, with no
+    Python-side beta adaptation in between.
+    """
+
+    def __init__(self, mode, dtype, n=128, num_replicas=8):
+        rng = np.random.default_rng(5)
+        self.mode = mode
+        self.h = rng.standard_normal(n).astype(dtype)
+        J = np.triu(rng.standard_normal((n, n)), 1).astype(dtype)
+        self.J = J + J.T
+        self.betas = np.geomspace(0.05, 3.0, num_replicas).astype(dtype)
+        rows, cols = np.nonzero(self.J)
+        self.row_offsets = np.searchsorted(rows, np.arange(n + 1)).astype(np.int32)
+        self.col_indices = cols.astype(np.int32)
+        self.values = self.J[rows, cols].astype(dtype)
+
+    def sample(self, num_sweeps, num_reads, exchange_interval, seed):
+        import digitalannealer._core as _core
+
+        run = (num_sweeps, num_reads, exchange_interval, 0.1, seed)
+        if self.mode == "dense":
+            return _core.pt_sample_ising(self.h, self.J, self.betas, *run)
+        return _core.pt_sample_ising_sparse(
+            self.h, self.row_offsets, self.col_indices, self.values, self.betas, *run
+        )
+
+    def stats(self, num_sweeps, num_reads, exchange_interval, seed):
+        import digitalannealer._core as _core
+
+        run = (num_sweeps, num_reads, exchange_interval, 0.1, seed)
+        if self.mode == "dense":
+            rates = _core.pt_exchange_stats(self.h, self.J, self.betas, *run)
+        else:
+            rates = _core.pt_exchange_stats_sparse(
+                self.h,
+                self.row_offsets,
+                self.col_indices,
+                self.values,
+                self.betas,
+                *run,
+            )
+        return np.asarray(rates, dtype=np.float64)
+
+
+@pytest.mark.parametrize("mode", ["dense", "sparse"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+class TestPTCoreReads:
+    """GPU PT reads are independent of each other."""
+
+    pytestmark = SKIP_CUDA
+
+    # 505 = 50 full rounds of 10 plus a 5-sweep final round, whose shorter
+    # schedule layout must not leak into the next read.
+    NUM_SWEEPS, EXCHANGE_INTERVAL, SEED = 505, 10, 123
+
+    def test_second_read_matches_single_read_with_next_seed(self, mode, dtype):
+        """Per-read seeds are seed + read, so read 1 of a seed-s run must equal
+        read 0 of a seed-(s + 1) run."""
+        problem = _PTCoreProblem(mode, dtype)
+        samples_two, energies_two = problem.sample(
+            self.NUM_SWEEPS, 2, self.EXCHANGE_INTERVAL, self.SEED
+        )
+        samples_one, energies_one = problem.sample(
+            self.NUM_SWEEPS, 1, self.EXCHANGE_INTERVAL, self.SEED + 1
+        )
+
+        np.testing.assert_array_equal(samples_two[1], samples_one[0])
+        assert energies_two[1] == energies_one[0]
+
+    def test_exchange_stats_accumulate_independent_reads(self, mode, dtype):
+        """Every read counts the same attempts per pair, so the two-read acceptance
+        rate is the mean of the two single-read rates."""
+        problem = _PTCoreProblem(mode, dtype)
+        both = problem.stats(self.NUM_SWEEPS, 2, self.EXCHANGE_INTERVAL, self.SEED)
+        first = problem.stats(self.NUM_SWEEPS, 1, self.EXCHANGE_INTERVAL, self.SEED)
+        second = problem.stats(
+            self.NUM_SWEEPS, 1, self.EXCHANGE_INTERVAL, self.SEED + 1
+        )
+
+        np.testing.assert_allclose(both, (first + second) / 2, atol=1e-6)
+
+
 class TestPTBenefitOverDA:
     """Verify PT correctness properties related to RNG continuity and best-replica selection.
 
