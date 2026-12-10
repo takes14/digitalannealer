@@ -157,6 +157,14 @@ target_compile_options(da_kernels PRIVATE
 )
 
 # Python module
+# pybind11_add_module links pybind11::lto in Release unless CMAKE_INTERPROCEDURAL_OPTIMIZATION
+# is defined. Its interface flags also reach the nvcc device-link step, which turns
+# cmake_device_link.o into a GCC LTO object and leaves fatbinData undefined at import time.
+# Defining the variable keeps IPO under DA_ENABLE_IPO (the per-config property set below
+# takes precedence) while respecting an explicit -DCMAKE_INTERPROCEDURAL_OPTIMIZATION.
+if(NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
+endif()
 pybind11_add_module(_core
     ${CMAKE_CURRENT_SOURCE_DIR}/bindings/main.cpp
 )
