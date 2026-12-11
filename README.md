@@ -120,8 +120,10 @@ To build the C++ backend with debug symbols and run GoogleTest:
 > **Recompile after backend changes:** If you modify files under `src/` (PyBind11/C++/CUDA backend), rebuild the compiled extension before testing or running examples:
 >
 > ```bash
-> uv pip install .
+> uv sync --reinstall-package digitalannealer
 > ```
+>
+> This keeps the editable install from `uv sync`. uv only rebuilds a local package on its own when `pyproject.toml` changes, so without `--reinstall-package` (or with `uv pip install .`) the extension can stay stale.
 
 ```bash
 uv run --group test cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTS=ON
