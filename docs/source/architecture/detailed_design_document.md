@@ -111,8 +111,8 @@ Per call:
 
 Flow mirrors dense DA but uses CSR arrays and sparse kernels:
 
-- validates sparse shared-memory fit (`validateSparseSharedMemory`) before launch,
-- launches **one** `daUpdateSparseKernel` over full `num_sweeps`,
+- needs no shared-memory check: spins and `delta_e` stay in global memory, so only VRAM bounds N,
+- launches **one** `daUpdateSparseKernel` (via `launchSparseUpdate`, block size from `sparseUpdateThreads`) over full `num_sweeps`,
 - computes energies with `computeEnergySparseKernel`.
 
 ## 4.3 PT engines (`pt_sample_gpu`, `pt_sample_sparse_gpu`)
@@ -139,7 +139,7 @@ Host-orchestrated in rounds, one read at a time:
 1. Allocate model + replica state buffers (`spins`, `delta_e`, `energies`, `replica_map`, RNG states, `d_pt_schedule`, persistent `d_offsets`).
 2. Track the round length the device schedule `d_pt_schedule` is laid out for. The update kernel reads it as `betas[temp_idx * sweeps_this_round + s]`, so the constant per-replica block (shape `[num_replicas * sweeps_this_round]`) is uploaded before any round whose length differs from the current layout: the first round, a shorter final round, and the first round of the next read.
 3. For each read:
-    - initialize exchange and selection RNG states,
+    - initialize exchange RNG states,
     - reset `replica_map` to identity,
     - initialize spins and initial `delta_e`,
     - compute initial energies once,
@@ -162,7 +162,7 @@ Host-orchestrated in rounds, one read at a time:
 
 ## 5.1 Common initialization kernels
 
-- `initRngStates`: initializes small per-replica `curandState` arrays (sparse PT exchange RNG; sparse selection RNG). Dense PT seeds each read's exchange states with `launchInitExchangeRngStates`.
+- `initRngStates`: initializes small per-replica `curandState` arrays (sparse PT exchange RNG). Dense PT seeds each read's exchange states with `launchInitExchangeRngStates`.
 - `initSpinsBatchedKernel` (via `launchInitSpinsBatched`): `initSpinsKernel` for reads batched along grid y, one seed per read.
 - `initSpinsKernel`: stateless Philox-based spin initialization (`±1`).
 - `computeInitialDeltaEKernel` (via `launchInitialDeltaE`): one warp per row reads `J[i][·]` contiguously and reduces with shuffles, looping over replicas so the row is reused from cache.
@@ -197,9 +197,10 @@ Host-orchestrated in rounds, one read at a time:
 
 ## 5.3 Sparse DA update (`daUpdateSparseKernel`)
 
-- Always shared-memory-resident for spins/`delta_e` in the update loop.
-- Uses CSR neighborhood traversal for differential updates.
-- Candidate selection uses thread 0 linear scan over accepted spins (uniform by index among accepted set).
+- Spins and `delta_e` stay in global memory; thread `tid` owns spins `i = tid + k * blockDim.x` (coalesced reads).
+- Per sweep it runs the dense generic kernel's steps 1–3 with the same helpers (`da_sweep_common.cuh`): Philox acceptance draws addressed by (sweep, element group, thread, replica), a single-barrier block scan of candidate counts, and a uniform choice by the `DenseSelection` word; the owning thread replays its draws to locate and flip the candidate.
+- The differential update visits only the CSR row of the selected spin (threads stride over its neighbours) with the same update term as dense mode. Neighbours belong to other threads, so an accepted sweep ends with a third barrier before the next count (a rejected sweep costs one).
+- Hence the transition probabilities equal the parallel-trial DA of Aramon et al. (2019), and from the same state, seed and block size the sparse kernel flips the same spins as the dense generic kernel (`DAEngineTest.SparseUpdateMatchesDenseGenericKernel` checks bit-identical spins, ΔE, energies and offsets).
 - Same PT extension points as dense (`replica_map`, `sweep_offset`, persistent `offsets`, incremental `energies`).
 
 ## 5.4 PT exchange step (`ptExchangePair`, `launchPtExchangeRound`)
@@ -228,9 +229,8 @@ Host-orchestrated in rounds, one read at a time:
 
 - Python chooses dense vs sparse via `sparse` argument.
 - Dense kernels auto-select the register-resident kernel by problem size (`selectDenseRegK`); larger problems use the generic global-memory kernel. `launchDenseUpdate` rejects a block size that is not a multiple of 32 in [32, 1024] or a register K that does not cover N.
-- Sparse kernels require shared-memory fit from `validateSparseSharedMemory`.
-    - If not fit, engine throws runtime error.
-    - There is **no automatic GPU dense fallback** when sparse mode exceeds shared-memory capacity.
+- Sparse kernels keep per-spin state in global memory, so the problem size is bounded only by VRAM (`estimateVramSparseDA/PT`). Block size comes from `sparseUpdateThreads`; `launchSparseUpdate` rejects one that is not a multiple of 32 in [32, 1024].
+    - There is **no automatic GPU dense fallback** when sparse mode runs out of VRAM.
 - Sparse CSR input must satisfy strict symmetry and structural invariants at binding boundary.
 
 ---
@@ -260,7 +260,7 @@ Host-orchestrated in rounds, one read at a time:
 - PT per-read seeds:
     - `generate_pt_actual_seed(seed, read, ...)`,
     - `generate_pt_exchange_seed(seed, read, ...)`.
-- Sparse selection RNG stream uses `actual_seed ^ kSelectionSeedSalt`; dense kernels draw the selection from the `actual_seed` Philox key under a separate counter tag (`PhiloxTag::DenseSelection`).
+- Dense and sparse update kernels draw the selection from the `actual_seed` Philox key under a separate counter tag (`PhiloxTag::DenseSelection`).
 
 ## 7.4 CUDA error propagation
 
@@ -278,5 +278,5 @@ Host-orchestrated in rounds, one read at a time:
 | Python model/validation | `digitalannealer/models/converters.py`, `digitalannealer/utils/*.py`               | QUBO/Ising conversion, dense/CSR normalization, dtype/input checks, CSR validation, CPU fallback energy utilities         |
 | Bindings                | `src/bindings/main.cpp`                                                            | Array-shape/CSR validation, dtype dispatch, GIL release, Python ↔ C++ bridge                                              |
 | Engines                 | `src/engine/da_engine.cu`, `pt_engine.cu`, `memory_strategy.h`, `seed_constants.h` | Memory planning, stream/memory orchestration, schedule upload policy, launch sequencing, host-side best-replica selection |
-| Kernels                 | `src/kernels/da_update_dense.cu`, `da_update_sparse.cu`, `pt_exchange.cu`          | Spin init, ΔE init, annealing updates, exchange, energy kernels                                                           |
+| Kernels                 | `src/kernels/da_update_dense.cu`, `da_update_sparse.cu`, `da_sweep_common.cuh`, `pt_exchange.cu` | Spin init, ΔE init, annealing updates, exchange, energy kernels                                                           |
 | C++ utils               | `src/utils/*.cuh`                                                                  | CUDA checks, stream RAII, device pool, cached device props, launch helper declarations, Philox helper                     |

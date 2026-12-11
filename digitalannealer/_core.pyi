@@ -87,7 +87,7 @@ def da_sample_ising_sparse(
         Tuple of (samples, energies).
 
     Raises:
-        RuntimeError: If problem size exceeds shared memory capacity.
+        RuntimeError: If GPU memory is insufficient.
     """
     ...
 
@@ -121,7 +121,7 @@ def pt_sample_ising_sparse(
         Tuple of (samples, energies).
 
     Raises:
-        RuntimeError: If problem size exceeds shared memory capacity.
+        RuntimeError: If GPU memory is insufficient.
     """
     ...
 

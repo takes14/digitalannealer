@@ -28,9 +28,11 @@ class DASampler(BaseSampler):
     Supports two modes:
         - Dense mode (default): Uses dense interaction matrix. Best for fully-connected
           or near-fully-connected graphs.
-        - Sparse mode: Uses CSR (Compressed Sparse Row) format with Shared Memory Resident
-          (SMR) architecture. Best for sparse graphs. Problem size is limited by GPU
-          shared memory capacity (varies by GPU model).
+        - Sparse mode: Uses CSR (Compressed Sparse Row) format. A flip updates only
+          the neighbors of the flipped spin and memory grows with N + nnz instead of
+          N². Problem size is limited by GPU memory and by the 32-bit CSR indices:
+          fewer than 2**31 stored entries (each coupling is stored twice). Best for
+          large sparse graphs.
 
     Example:
         >>> sampler = DASampler()
@@ -132,10 +134,11 @@ class DASampler(BaseSampler):
             beta_max: Maximum inverse temperature (default: 10.0).
             offset_delta: Dynamic offset increment on rejection (default: 0.1).
             seed: Random seed. Overrides the sampler's seed if provided.
-            sparse: If True, use sparse CSR mode with Shared Memory Resident (SMR)
-                architecture. Best for sparse graphs. Problem size is limited by GPU
-                shared memory capacity (typically a few thousand spins). If False
-                (default), use dense mode which is better for fully-connected graphs.
+            sparse: If True, use sparse CSR mode: memory grows with N + nnz and a flip
+                updates only the flipped spin's neighbors, so it suits large sparse
+                graphs (limited by GPU memory and by fewer than 2**31 stored CSR
+                entries; each coupling is stored twice). If False (default), use
+                dense mode, which is faster for small or densely connected problems.
             dtype: Data type for computation. Currently only np.float32 is supported;
                 specifying other dtypes raises ValueError.
             **kwargs: Additional parameters. Unknown keys are ignored with a warning
@@ -146,8 +149,7 @@ class DASampler(BaseSampler):
 
         Raises:
             ValueError: If input validation fails.
-            RuntimeError: If GPU memory is insufficient or problem exceeds
-                shared memory capacity (sparse mode only).
+            RuntimeError: If GPU memory is insufficient.
         """
         # Validate input and prepare dtype/seed
         dtype, effective_seed = self._validate_and_prepare_inputs(h, J, dtype, seed)
@@ -253,10 +255,10 @@ class DASampler(BaseSampler):
             dimod.SampleSet with samples and energies.
 
         Notes:
-            Sparse mode uses Shared Memory Resident (SMR) architecture.
-            Problem size is limited by GPU shared memory capacity.
-            Best for sparse graphs with few interactions.
-            Memory usage: O(nnz) where nnz is the number of non-zero entries.
+            Spins and delta_E stay in GPU global memory; a flip updates only the
+            CSR neighbors of the flipped spin. Problem size is limited only by GPU
+            memory: O(N + nnz) for the model and O(N) per read.
+            Best for sparse graphs with few interactions per spin.
         """
         h_dense, row_offsets, col_indices, values, var_labels = (
             normalize_ising_to_sparse(h, J)

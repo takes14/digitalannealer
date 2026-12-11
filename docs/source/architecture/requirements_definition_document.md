@@ -85,7 +85,7 @@ The primary execution path runs annealing and (for PT) replica exchange on GPU. 
     - Low-level `_core` bindings perform additional CSR structural validation and reject malformed CSR with clear exceptions.
 - **Sparse mode behavior:**
     - `sparse=True` uses sparse GPU kernels when CUDA backend exists.
-    - If sparse shared-memory requirement exceeds device capacity, sampling raises `RuntimeError` (no automatic dense GPU fallback).
+    - Sparse problem size is bounded only by VRAM; insufficient VRAM raises `RuntimeError` (no automatic dense GPU fallback).
     - If CUDA backend is unavailable, sparse sampling warns and falls back to dense CPU simulation.
 
 ### 2.3 User Interface (API)
@@ -111,8 +111,7 @@ The primary execution path runs annealing and (for PT) replica exchange on GPU. 
     - VRAM pre-checks use `estimateVram*()` plus pool-alignment overhead and a 90% free-memory safety margin.
     - Insufficient memory raises `RuntimeError` before heavy kernel execution.
 - **Shared-memory constraints:**
-    - Sparse kernels require SMR shared memory to fit per block; otherwise raise `RuntimeError`.
-    - Dense kernels use registers or global memory for per-spin state and need no dynamic shared memory.
+    - Dense kernels use registers or global memory for per-spin state, and sparse kernels use global memory; neither needs dynamic shared memory, so per-block shared memory does not limit the problem size.
 - **Determinism:**
     - Fixed seeds produce deterministic runs for both DA and PT paths.
     - `seed=None` uses non-deterministic seed resolution.
@@ -122,7 +121,7 @@ The primary execution path runs annealing and (for PT) replica exchange on GPU. 
 ## 4. Testing Strategy
 
 - **C++ backend tests (`tests/cpp/engine_tests.cu`):**
-    - DA/PT basic execution, energy consistency, seed behavior, exchange-map invariants, VRAM estimates, partial-interval PT boundaries, sparse shared-memory limit checks.
+    - DA/PT basic execution, energy consistency, seed behavior, exchange-map invariants, VRAM estimates, partial-interval PT boundaries, sparse/dense kernel equivalence, and sparse runs far beyond per-block shared memory.
 - **Python tests (`tests/python/`):**
     - Sampler API behavior, metadata, dtype handling, parameter validation, QUBO/Ising conversions, CSR validation, dense/sparse consistency, adaptation behavior, and error propagation.
 - **Execution practice:** run targeted test cases rather than full-suite runs for iterative development.

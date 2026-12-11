@@ -438,9 +438,6 @@ void pt_exchange_stats_sparse_gpu(const FloatT* h, const int* row_offsets, const
     const cudaDeviceProp& prop = getCachedDeviceProperties();
     const int num_pairs = num_replicas - 1;
 
-    const size_t shared_mem_size =
-        validateSparseSharedMemory<FloatT>(n_spins, prop.sharedMemPerBlock, "N=");
-
     const size_t base_bytes =
         estimateVramSparsePT<FloatT>(n_spins, nnz, num_replicas, exchange_interval);
     const size_t stats_bytes = 2 * static_cast<size_t>(num_pairs) * sizeof(int);
@@ -459,7 +456,6 @@ void pt_exchange_stats_sparse_gpu(const FloatT* h, const int* row_offsets, const
     FloatT* d_betas_dev = pool.allocate<FloatT>(num_replicas);
     int8_t* d_spins = pool.allocate<int8_t>(static_cast<size_t>(num_replicas) * n_spins);
     FloatT* d_delta_e = pool.allocate<FloatT>(static_cast<size_t>(num_replicas) * n_spins);
-    curandState* d_selection_rng = pool.allocate<curandState>(num_replicas);
     FloatT* d_energies = pool.allocate<FloatT>(num_replicas);
     int* d_replica_map = pool.allocate<int>(num_replicas);
     curandState* d_exchange_rng = pool.allocate<curandState>(num_replicas);
@@ -485,6 +481,7 @@ void pt_exchange_stats_sparse_gpu(const FloatT* h, const int* row_offsets, const
     CUDA_CHECK(cudaMemsetAsync(d_accept_counts, 0, num_pairs * sizeof(int), stream));
 
     const int threads_for_sparse = choose_threads_for_spin_kernels(prop, n_spins);
+    const int update_threads = sparseUpdateThreads(prop, n_spins);
     const int threads_for_energy =
         select_power_of_two_threads(n_spins, choose_threads_for_1d(prop, 256));
     const int threads_for_replica_kernels = choose_threads_for_1d(prop, 256);
@@ -495,17 +492,30 @@ void pt_exchange_stats_sparse_gpu(const FloatT* h, const int* row_offsets, const
     const int warmup_exchange_cycles =
         computeAdaptWarmupExchangeCycles(num_sweeps, exchange_interval);
 
+    // Update arguments fixed for the whole run; each round sets its length,
+    // the read's seed and the sweep offset.
+    SparseUpdateParams<FloatT> update;
+    update.spins = d_spins;
+    update.delta_e = d_delta_e;
+    update.row_offsets = d_row_offsets;
+    update.col_indices = d_col_indices;
+    update.values = d_values;
+    update.betas = d_pt_schedule;
+    update.offset_delta = offset_delta;
+    update.n_spins = n_spins;
+    update.per_replica_schedule = true;
+    update.replica_map = d_replica_map;
+    update.energies = d_energies;
+    update.offsets = d_offsets;
+
     // Round length the device schedule is currently laid out for (0 = not uploaded).
     int schedule_sweeps = 0;
     for (int read = 0; read < num_reads; read++) {
         uint64_t actual_seed = generate_pt_actual_seed(seed, read);
         uint64_t exchange_seed = generate_pt_exchange_seed(seed, read);
-        uint64_t selection_seed = actual_seed ^ kSelectionSeedSalt;
 
         initRngStates<<<grid_size_replicas, threads_for_replica_kernels, 0, stream>>>(
             d_exchange_rng, num_replicas, exchange_seed);
-        initRngStates<<<grid_size_replicas, threads_for_replica_kernels, 0, stream>>>(
-            d_selection_rng, num_replicas, selection_seed);
         CUDA_CHECK_LAST_ERROR();
 
         launchInitReplicaMap(d_replica_map, num_replicas, /*num_batches=*/1, stream);
@@ -537,13 +547,10 @@ void pt_exchange_stats_sparse_gpu(const FloatT* h, const int* row_offsets, const
                 schedule_sweeps = sweeps_this_round;
             }
 
-            daUpdateSparseKernel<FloatT>
-                <<<num_replicas, threads_for_sparse, shared_mem_size, stream>>>(
-                    d_spins, d_delta_e, d_selection_rng, d_h, d_row_offsets, d_col_indices,
-                    d_values, d_pt_schedule, offset_delta, n_spins, sweeps_this_round,
-                    /*per_replica_schedule=*/true, d_replica_map, actual_seed, d_energies,
-                    sweeps_done, d_offsets);
-            CUDA_CHECK_LAST_ERROR();
+            update.num_sweeps = sweeps_this_round;
+            update.rng_seed = actual_seed;
+            update.sweep_offset = static_cast<unsigned int>(sweeps_done);
+            launchSparseUpdate<FloatT>(update, num_replicas, update_threads, stream);
 
             sweeps_done += sweeps_this_round;
 
@@ -570,9 +577,9 @@ void pt_exchange_stats_sparse_gpu(const FloatT* h, const int* row_offsets, const
 /**
  * @brief Run Parallel Tempering Digital Annealer sampling on GPU (sparse CSR mode).
  *
- * Identical control flow to pt_sample_gpu (dense) but uses CSR input for J
- * and the sparse SMR kernel (daUpdateSparseKernel) where spins and ΔE reside
- * in shared memory.  Problem size is limited by shared memory capacity.
+ * Same exchange protocol as pt_sample_gpu (dense), one read at a time, with
+ * CSR input for J and the sparse update kernel (launchSparseUpdate).  Spins and
+ * ΔE stay in global memory, so the problem size is bounded only by VRAM.
  *
  * @tparam FloatT            float or double
  * @param h                  Linear biases [n_spins].
@@ -591,8 +598,7 @@ void pt_exchange_stats_sparse_gpu(const FloatT* h, const int* row_offsets, const
  * @param out_samples        Output spin configurations [num_reads × n_spins].
  * @param out_energies       Output energies [num_reads].
  *
- * @throws std::runtime_error if VRAM is insufficient or problem exceeds
- *         shared memory capacity.
+ * @throws std::runtime_error if VRAM is insufficient.
  */
 template <typename FloatT>
 void pt_sample_sparse_gpu(const FloatT* h, const int* row_offsets, const int* col_indices,
@@ -608,11 +614,8 @@ void pt_sample_sparse_gpu(const FloatT* h, const int* row_offsets, const int* co
     // VRAM check (Philox-aware)
     validateAvailableVram(required_pool_bytes, "sparse PT mode (Philox)");
 
-    // Shared memory for sparse SMR
-    const size_t shared_mem_size =
-        validateSparseSharedMemory<FloatT>(n_spins, prop.sharedMemPerBlock, "N=");
-
     const int threads_for_sparse = choose_threads_for_spin_kernels(prop, n_spins);
+    const int update_threads = sparseUpdateThreads(prop, n_spins);
     const int threads_for_energy =
         select_power_of_two_threads(n_spins, choose_threads_for_1d(prop, 256));
 
@@ -626,7 +629,6 @@ void pt_sample_sparse_gpu(const FloatT* h, const int* row_offsets, const int* co
     FloatT* d_betas_dev = pool.allocate<FloatT>(num_replicas);
     int8_t* d_spins = pool.allocate<int8_t>(static_cast<size_t>(num_replicas) * n_spins);
     FloatT* d_delta_e = pool.allocate<FloatT>(static_cast<size_t>(num_replicas) * n_spins);
-    curandState* d_selection_rng = pool.allocate<curandState>(num_replicas);
     FloatT* d_energies = pool.allocate<FloatT>(num_replicas);
     int* d_replica_map = pool.allocate<int>(num_replicas);
     curandState* d_exchange_rng = pool.allocate<curandState>(num_replicas);
@@ -653,17 +655,30 @@ void pt_sample_sparse_gpu(const FloatT* h, const int* row_offsets, const int* co
     const int grid_size_replicas =
         (num_replicas + threads_for_replica_kernels - 1) / threads_for_replica_kernels;
 
+    // Update arguments fixed for the whole run; each round sets its length,
+    // the read's seed and the sweep offset.
+    SparseUpdateParams<FloatT> update;
+    update.spins = d_spins;
+    update.delta_e = d_delta_e;
+    update.row_offsets = d_row_offsets;
+    update.col_indices = d_col_indices;
+    update.values = d_values;
+    update.betas = d_pt_schedule;
+    update.offset_delta = offset_delta;
+    update.n_spins = n_spins;
+    update.per_replica_schedule = true;
+    update.replica_map = d_replica_map;
+    update.energies = d_energies;
+    update.offsets = d_offsets;
+
     // Round length the device schedule is currently laid out for (0 = not uploaded).
     int schedule_sweeps = 0;
     for (int read = 0; read < num_reads; read++) {
         uint64_t actual_seed = generate_pt_actual_seed(seed, read);
         uint64_t exchange_seed = generate_pt_exchange_seed(seed, read);
-        uint64_t selection_seed = actual_seed ^ kSelectionSeedSalt;
 
         initRngStates<<<grid_size_replicas, threads_for_replica_kernels, 0, stream>>>(
             d_exchange_rng, num_replicas, exchange_seed);
-        initRngStates<<<grid_size_replicas, threads_for_replica_kernels, 0, stream>>>(
-            d_selection_rng, num_replicas, selection_seed);
         CUDA_CHECK_LAST_ERROR();
 
         launchInitReplicaMap(d_replica_map, num_replicas, /*num_batches=*/1, stream);
@@ -696,13 +711,10 @@ void pt_sample_sparse_gpu(const FloatT* h, const int* row_offsets, const int* co
                 schedule_sweeps = sweeps_this_round;
             }
 
-            daUpdateSparseKernel<FloatT>
-                <<<num_replicas, threads_for_sparse, shared_mem_size, stream>>>(
-                    d_spins, d_delta_e, d_selection_rng, d_h, d_row_offsets, d_col_indices,
-                    d_values, d_pt_schedule, offset_delta, n_spins, sweeps_this_round,
-                    /*per_replica_schedule=*/true, d_replica_map, actual_seed, d_energies,
-                    sweeps_done, d_offsets);
-            CUDA_CHECK_LAST_ERROR();
+            update.num_sweeps = sweeps_this_round;
+            update.rng_seed = actual_seed;
+            update.sweep_offset = static_cast<unsigned int>(sweeps_done);
+            launchSparseUpdate<FloatT>(update, num_replicas, update_threads, stream);
 
             sweeps_done += sweeps_this_round;
 

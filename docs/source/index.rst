@@ -20,7 +20,7 @@ Features
 - **Parallel Tempering**: Multiple replicas at different temperatures with
   GPU-resident replica exchange.
 - **Dense & Sparse Modes**: Dense interaction matrix for fully-connected
-  graphs; CSR + shared-memory path for sparse problems.
+  graphs; CSR path for large sparse problems.
 - **dimod Compatible**: Accepts ``dict`` / NumPy inputs and returns
   ``dimod.SampleSet``.
 

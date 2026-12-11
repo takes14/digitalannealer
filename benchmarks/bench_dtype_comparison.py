@@ -453,7 +453,7 @@ def main() -> None:
     parser.add_argument(
         "--skip-sparse",
         action="store_true",
-        help="Skip sparse mode benchmarks (useful for large N where sparse SMR may fail).",
+        help="Skip sparse mode benchmarks.",
     )
     args = parser.parse_args()
 

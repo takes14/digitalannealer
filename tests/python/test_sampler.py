@@ -408,6 +408,27 @@ class TestDASamplerSparse:
             )
             assert np.isclose(energy, expected_energy, atol=1e-4)
 
+    def test_sparse_runs_beyond_former_shared_memory_limit(self):
+        """Sparse mode keeps spins and ΔE in global memory, so N is VRAM-bound.
+
+        N = 20,000 needs about 176 KB per replica, far above the 48 KB per-block
+        shared memory that capped the former kernel at about 5,400 float spins.
+        """
+        n = 20_000
+        h = {i: 0.05 if i % 2 == 0 else -0.05 for i in range(n)}
+        J = {(i, (i + 1) % n): -1.0 for i in range(n)}
+
+        result = DASampler(seed=42).sample_ising(
+            h, J, num_sweeps=2000, num_reads=2, sparse=True
+        )
+
+        assert len(result) == 2
+        bqm = dimod.BinaryQuadraticModel.from_ising(h, J)
+        expected = bqm.energies(result)
+        np.testing.assert_allclose(result.record.energy, expected, atol=1e-2)
+        # A random start has energy ≈ 0; the run must anneal downhill.
+        assert result.first.energy < -1000.0
+
 
 class TestPTDASampler:
     """Tests for PTDASampler class."""
@@ -623,6 +644,28 @@ class TestPTDASamplerSparse:
         # Same seed should give same samples
         for s1, s2 in zip(result1.samples(), result2.samples(), strict=True):
             assert dict(s1) == dict(s2)
+
+    def test_sparse_pt_runs_beyond_former_shared_memory_limit(self):
+        """Sparse PT (including beta adaptation) runs N far above 5,400 spins."""
+        n = 20_000
+        h = {i: 0.05 if i % 2 == 0 else -0.05 for i in range(n)}
+        J = {(i, (i + 1) % n): -1.0 for i in range(n)}
+
+        result = PTDASampler(seed=42).sample_ising(
+            h,
+            J,
+            num_sweeps=2000,
+            num_reads=2,
+            num_replicas=4,
+            exchange_interval=50,
+            sparse=True,
+        )
+
+        assert len(result) == 2
+        bqm = dimod.BinaryQuadraticModel.from_ising(h, J)
+        expected = bqm.energies(result)
+        np.testing.assert_allclose(result.record.energy, expected, atol=1e-2)
+        assert result.first.energy < -1000.0
 
 
 class _PTCoreProblem:
@@ -1177,8 +1220,7 @@ class TestErrorCases:
         """Test that combination of large problem and many reads triggers memory check.
 
         Uses the dedicated VRAM pre-check binding to verify that the C++ engine
-        accounts for per-read buffers (spins, delta_E, selection_rng) in its
-        VRAM estimate.
+        accounts for per-read buffers (spins, delta_E) in its VRAM estimate.
         """
         from digitalannealer._core import check_vram_dense_da
 

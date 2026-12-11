@@ -154,18 +154,16 @@ void da_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* beta_schedule
 /**
  * @brief Run Digital Annealer sampling on GPU (sparse CSR mode).
  *
- * Sparse mode uses the Shared Memory Resident (SMR) architecture: spins and
- * ΔE arrays are loaded into GPU shared memory at kernel start and all updates
- * are performed there for fast random access, avoiding global memory traffic.
- * This constrains the problem to what fits in shared memory (typically
- * N ≤ 4 000 spins depending on the GPU).
+ * Spins and ΔE stay in global memory and a flip updates only the CSR
+ * neighbours of the flipped spin, so memory grows with N + nnz rather than N²
+ * and the problem size is bounded only by VRAM.
  *
  * Pipeline (all ops on the same CUDA stream, single cudaStreamSynchronize):
- *  1. VRAM and shared-memory pre-checks.
+ *  1. VRAM pre-check.
  *  2. Pool allocation and async host→device copies of h, CSR arrays, beta_schedule.
  *  3. Philox-based spin initialisation (initSpinsKernel).
  *  4. Initial ΔE computation (computeInitialDeltaESparseKernel).
- *  5. Main annealing loop (daUpdateSparseKernel).
+ *  5. Main annealing loop (launchSparseUpdate).
  *  6. Final energy computation (computeEnergySparseKernel).
  *  7. Async device→host copies of samples and energies.
  *
@@ -184,8 +182,7 @@ void da_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* beta_schedule
  * @param out_samples     Output spin configurations [num_reads × n_spins].
  * @param out_energies    Output energies [num_reads].
  *
- * @throws std::runtime_error if VRAM is insufficient or problem exceeds
- *         shared memory capacity.
+ * @throws std::runtime_error if VRAM is insufficient.
  */
 template <typename FloatT>
 void da_sample_sparse_gpu(const FloatT* h, const int* row_offsets, const int* col_indices,
@@ -199,11 +196,8 @@ void da_sample_sparse_gpu(const FloatT* h, const int* row_offsets, const int* co
     // Check VRAM (Philox-aware)
     validateAvailableVram(required_pool_bytes, "sparse DA mode (Philox)");
 
-    // Check shared memory for sparse SMR
-    const size_t shared_mem_size =
-        validateSparseSharedMemory<FloatT>(n_spins, prop.sharedMemPerBlock);
-
     const int threads_per_block = choose_threads_for_spin_kernels(prop, n_spins);
+    const int update_threads = sparseUpdateThreads(prop, n_spins);
     const int threads_for_energy =
         select_power_of_two_threads(n_spins, choose_threads_for_1d(prop, 256));
 
@@ -220,7 +214,6 @@ void da_sample_sparse_gpu(const FloatT* h, const int* row_offsets, const int* co
     FloatT* d_betas = pool.allocate<FloatT>(num_sweeps);
     int8_t* d_spins = pool.allocate<int8_t>(static_cast<size_t>(num_reads) * n_spins);
     FloatT* d_delta_e = pool.allocate<FloatT>(static_cast<size_t>(num_reads) * n_spins);
-    curandState* d_selection_rng = pool.allocate<curandState>(num_reads);
     FloatT* d_energies = pool.allocate<FloatT>(num_reads);
 
     // Copy model (async on stream)
@@ -236,14 +229,6 @@ void da_sample_sparse_gpu(const FloatT* h, const int* row_offsets, const int* co
 
     // Seed
     const uint64_t actual_seed = resolve_seed(seed);
-    const uint64_t selection_seed = actual_seed ^ kSelectionSeedSalt;
-
-    // Init selection RNG
-    int rng_block = choose_threads_for_1d(prop, 256);
-    int selection_grid = (num_reads + rng_block - 1) / rng_block;
-    initRngStates<<<selection_grid, rng_block, 0, stream>>>(d_selection_rng, num_reads,
-                                                            selection_seed);
-    CUDA_CHECK_LAST_ERROR();
 
     // Init spins (Philox)
     initSpinsKernel<<<num_reads, threads_per_block, 0, stream>>>(d_spins, n_spins, num_reads,
@@ -255,14 +240,19 @@ void da_sample_sparse_gpu(const FloatT* h, const int* row_offsets, const int* co
         d_spins, d_h, d_row_offsets, d_col_indices, d_values, d_delta_e, n_spins, num_reads);
     CUDA_CHECK_LAST_ERROR();
 
-    // Run annealing (sparse kernel)
-    daUpdateSparseKernel<FloatT><<<num_reads, threads_per_block, shared_mem_size, stream>>>(
-        d_spins, d_delta_e, d_selection_rng, d_h, d_row_offsets, d_col_indices, d_values, d_betas,
-        offset_delta, n_spins, num_sweeps,
-        /*per_replica_schedule=*/false, /*replica_map=*/nullptr, actual_seed,
-        /*energies=*/nullptr,
-        /*sweep_offset=*/0, /*offsets=*/nullptr);
-    CUDA_CHECK_LAST_ERROR();
+    // Run annealing (sparse kernel, whole schedule in one launch)
+    SparseUpdateParams<FloatT> update;
+    update.spins = d_spins;
+    update.delta_e = d_delta_e;
+    update.row_offsets = d_row_offsets;
+    update.col_indices = d_col_indices;
+    update.values = d_values;
+    update.betas = d_betas;
+    update.offset_delta = offset_delta;
+    update.n_spins = n_spins;
+    update.num_sweeps = num_sweeps;
+    update.rng_seed = actual_seed;
+    launchSparseUpdate<FloatT>(update, num_reads, update_threads, stream);
 
     // Energy
     computeEnergySparseKernel<FloatT>
