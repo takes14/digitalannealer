@@ -3,10 +3,10 @@
  * @brief Shared RNG seed salts and mixing constants.
  *
  * These constants are used to generate independent RNG streams for different
- * purposes within the annealing algorithms, preventing correlation between:
- * - Per-spin acceptance RNG (rng_states)
- * - Per-replica uniform candidate selection RNG (selection_rng)
- * - PT replica exchange decision RNG (exchange_rng)
+ * purposes within the annealing algorithms, preventing correlation between
+ * PT reads and between the spin-update and replica-exchange streams.  (The
+ * update kernels separate acceptance and selection draws by Philox counter
+ * tags instead; see rng.cuh.)
  */
 
 #pragma once
@@ -22,22 +22,10 @@ namespace digitalannealer {
  * This is floor(2^64 / phi) where phi is the golden ratio (1.618...).
  * This constant (0x9e3779b97f4a7c15) is commonly used in hash functions
  * and RNG mixing for its good distribution properties, as it spreads
- * bits uniformly across the 64-bit space. Used for:
- * - XOR salt for selection RNG seeds (Issue #95 fix)
- * - Seed mixing for PT per-read entropy (Issue #93 fix)
+ * bits uniformly across the 64-bit space. Used for seed mixing for PT
+ * per-read entropy (Issue #93 fix).
  */
 constexpr uint64_t kSeedMixConstant = 0x9e3779b97f4a7c15ULL;
-
-/**
- * @brief Salt for generating candidate selection RNG seeds.
- *
- * Applied via XOR to the base seed to create independent streams for
- * per-replica uniform candidate selection, separate from per-spin acceptance RNG.
- *
- * This is an alias for kSeedMixConstant for backward compatibility with
- * existing code that uses this name.
- */
-constexpr uint64_t kSelectionSeedSalt = kSeedMixConstant;
 
 /**
  * @brief Large offset for PT exchange RNG seeds.

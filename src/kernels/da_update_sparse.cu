@@ -1,43 +1,36 @@
 /**
  * @file da_update_sparse.cu
- * @brief Sparse mode Digital Annealer update kernel (CSR format, optimised)
+ * @brief Sparse (CSR) mode Digital Annealer kernels and their host-side launcher.
  *
- * Changes from original:
- * - Philox stateless RNG (no per-spin curandState parameter)
- * - Added rng_seed parameter for Philox generation
- * - __restrict__ pointer hints
- * - __ldg() for read-only CSR data access
+ * The update kernel runs the same parallel trial as the dense kernels
+ * (Aramon et al. 2019): every spin i is accepted independently when
+ * ΔE_i − E_off ≤ −ln(u_i)/β, one accepted spin is chosen uniformly at random
+ * and flipped, and the dynamic offset E_off resets to 0 on a flip or grows by
+ * offset_delta otherwise.  Only the ΔE update differs: a flip of spin k visits
+ * the CSR row of k (its neighbours) instead of a dense row of J.
+ *
+ * Spins and ΔE live in global memory, so the problem size is bounded only by
+ * VRAM.  Per sweep, thread tid reads its own spins i = tid + k·blockDim
+ * (coalesced), the block counts candidates with one exclusive scan, and the
+ * owning thread replays its own acceptance draws to locate the chosen one.
+ * Randomness uses the dense kernels' stateless Philox addresses (see
+ * da_sweep_common.cuh), so from the same state, seed and block size the sparse
+ * and dense generic kernels flip the same spins.
  */
 
 #include <cuda_runtime.h>
-#include <curand_kernel.h>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 
 #include "../utils/cuda_check.cuh"
+#include "../utils/kernel_forward_decl.cuh"
 #include "../utils/rng.cuh"
+#include "da_sweep_common.cuh"
 
 namespace digitalannealer {
-
-namespace {
-
-/**
- * @brief Align @p offset up to the next multiple of @p alignment.
- *
- * Used for shared-memory layout computations in getSparseSharedMemSize and
- * in the sparse kernel's runtime shared-memory pointer arithmetic to satisfy
- * type-alignment requirements.
- *
- * @param offset    Current byte offset.
- * @param alignment Required byte alignment (must be a power of two).
- * @return          Smallest value >= @p offset that is a multiple of @p alignment.
- */
-__host__ __device__ inline size_t alignOffset(size_t offset, size_t alignment) {
-    return (offset + alignment - 1) & ~(alignment - 1);
-}
-
-}  // namespace
 
 /**
  * @brief Compute initial delta_E for all spins using CSR format.
@@ -68,8 +61,8 @@ __global__ void computeInitialDeltaESparseKernel(
     if (replica >= n_replicas)
         return;
 
-    const int8_t* my_spins = spins + replica * n_spins;
-    FloatT* my_delta_e = delta_e + replica * n_spins;
+    const int8_t* my_spins = spins + static_cast<size_t>(replica) * n_spins;
+    FloatT* my_delta_e = delta_e + static_cast<size_t>(replica) * n_spins;
 
     for (int i = threadIdx.x; i < n_spins; i += blockDim.x) {
         FloatT local_field = h[i];
@@ -84,205 +77,125 @@ __global__ void computeInitialDeltaESparseKernel(
 }
 
 /**
- * @brief Main sparse DA update kernel — optimised with Philox RNG.
+ * @brief Sparse DA update: same transition as the dense kernels, CSR ΔE update.
  *
- * Uses Shared Memory Resident (SMR) architecture for spins and delta_E.
- * Philox eliminates per-spin curandState — no d_rng_states parameter.
+ * Thread tid owns i = tid + k·blockDim.  A sweep costs one barrier when no
+ * spin is accepted and three otherwise (scan, selection broadcast, and the end
+ * of the neighbour update, whose writes land in ΔE entries owned by other
+ * threads).  The owning thread replays its own acceptance draws to locate the
+ * selected candidate, so no per-spin flags or thresholds are stored.
  *
- * Grid: (n_replicas, 1, 1)
- * Block: (n_threads, 1, 1) where n_threads >= n_spins (or loop if larger)
+ * Grid:  (n_replicas, 1, 1)
+ * Block: multiple of 32, at most 1024
  */
 template <typename FloatT>
-__launch_bounds__(1024, 1) __global__ void daUpdateSparseKernel(
-    int8_t* __restrict__ spins, FloatT* __restrict__ delta_e,
-    curandState* selection_rng,  // [n_replicas] per-replica selection RNG
-    const FloatT* __restrict__ h, const int* __restrict__ row_offsets,
-    const int* __restrict__ col_indices, const FloatT* __restrict__ values,
-    const FloatT* __restrict__ betas, FloatT offset_delta, int n_spins, int num_sweeps,
-    bool per_replica_schedule, const int* __restrict__ replica_map,
-    uint64_t rng_seed,              // base seed for Philox RNG
-    FloatT* __restrict__ energies,  // [n_replicas] running energy (nullptr to skip)
-    unsigned int sweep_offset,      // global sweep index offset for Philox RNG continuity
-    FloatT* __restrict__ offsets    // [n_replicas] persistent dynamic offset (nullptr to reset)
-) {
-    extern __shared__ char shared_mem[];
+__launch_bounds__(1024, std::is_same_v<FloatT, double> ? 1 : 2) __global__
+    void daUpdateSparseKernel(SparseUpdateParams<FloatT> p) {
+    constexpr int kPerBlock = kPhiloxValuesPerBlock<FloatT>;
+    __shared__ int warp_totals[2][32];
+    __shared__ unsigned int selection_words[2];  // same protocol as the dense kernels
+    __shared__ int selected_index;
+    __shared__ FloatT selected_delta_e;
 
-    size_t off = 0;
+    const int tid = threadIdx.x;
+    const int bdim = static_cast<int>(blockDim.x);
+    const int temp_idx = blockIdx.x;
+    const uint64_t seed = p.rng_seed;
+    const int physical = (p.replica_map != nullptr) ? p.replica_map[temp_idx] : temp_idx;
+    const size_t slot = static_cast<size_t>(physical);
+    const int n_spins = p.n_spins;
 
-    int8_t* shared_spins = reinterpret_cast<int8_t*>(shared_mem + off);
-    off += static_cast<size_t>(n_spins) * sizeof(int8_t);
+    int8_t* spins = p.spins + slot * n_spins;
+    FloatT* delta_e = p.delta_e + slot * n_spins;
+    const FloatT* my_betas =
+        p.per_replica_schedule ? (p.betas + static_cast<size_t>(temp_idx) * p.num_sweeps) : p.betas;
 
-    off = alignOffset(off, alignof(FloatT));
-    FloatT* shared_delta_e = reinterpret_cast<FloatT*>(shared_mem + off);
-    off += static_cast<size_t>(n_spins) * sizeof(FloatT);
+    FloatT offset = (p.offsets != nullptr) ? p.offsets[slot] : static_cast<FloatT>(0);
+    FloatT energy = (p.energies != nullptr) ? p.energies[slot] : static_cast<FloatT>(0);
+    FloatT beta_next = (p.num_sweeps > 0) ? my_betas[0] : static_cast<FloatT>(1);
+    if (tid == 0 && p.num_sweeps > 0)
+        selection_words[0] = selectionWord(seed, p.sweep_offset, physical);
 
-    off = alignOffset(off, alignof(FloatT));
-    FloatT* shared_thresholds = reinterpret_cast<FloatT*>(shared_mem + off);
-    off += static_cast<size_t>(n_spins) * sizeof(FloatT);
+    for (int sweep = 0; sweep < p.num_sweeps; ++sweep) {
+        const FloatT inv_beta = inverseOf(beta_next);
+        const bool has_next = (sweep + 1 < p.num_sweeps);
+        if (has_next)
+            beta_next = __ldg(&my_betas[sweep + 1]);
+        const unsigned int global_sweep = p.sweep_offset + static_cast<unsigned int>(sweep);
 
-    off = alignOffset(off, alignof(int));
-    int* shared_count = reinterpret_cast<int*>(shared_mem + off);
-    off += sizeof(int);
+        // ---- Count own candidates ----
+        int count = 0;
+        {
+            uint4 block = make_uint4(0u, 0u, 0u, 0u);
+            int k = 0;
+            for (int i = tid; i < n_spins; i += bdim, ++k) {
+                const int j = k % kPerBlock;
+                if (j == 0)
+                    block = acceptanceBlock(seed, global_sweep, k / kPerBlock, tid, physical);
+                if (delta_e[i] - offset <= philox_neg_log<FloatT>(block, j) * inv_beta)
+                    ++count;
+            }
+        }
 
-    off = alignOffset(off, alignof(int));
-    int* shared_selected = reinterpret_cast<int*>(shared_mem + off);
-    off += sizeof(int);
+        const BlockScanResult scan = blockExclusiveScan(count, warp_totals[sweep & 1]);
+        const unsigned int sel_word = selection_words[sweep & 1];
+        if (tid == 0 && has_next)
+            selection_words[(sweep + 1) & 1] = selectionWord(seed, global_sweep + 1u, physical);
+        if (scan.total == 0) {
+            offset += p.offset_delta;
+            continue;
+        }
 
-    off = alignOffset(off, alignof(FloatT));
-    FloatT* shared_offset = reinterpret_cast<FloatT*>(shared_mem + off);
-    off += sizeof(FloatT);
+        // ---- Owner replays its draws to locate and flip the candidate ----
+        const int target = philox_uniform_index(sel_word, scan.total);
+        if (target >= scan.exclusive && target < scan.exclusive + count) {
+            int remaining = target - scan.exclusive;
+            uint4 block = make_uint4(0u, 0u, 0u, 0u);
+            int k = 0;
+            for (int i = tid; i < n_spins; i += bdim, ++k) {
+                const int j = k % kPerBlock;
+                if (j == 0)
+                    block = acceptanceBlock(seed, global_sweep, k / kPerBlock, tid, physical);
+                if (delta_e[i] - offset <= philox_neg_log<FloatT>(block, j) * inv_beta) {
+                    if (remaining == 0) {
+                        selected_index = i;
+                        selected_delta_e = delta_e[i];
+                        spins[i] = -spins[i];
+                        delta_e[i] = -delta_e[i];
+                        break;
+                    }
+                    --remaining;
+                }
+            }
+        }
+        __syncthreads();
 
-    off = alignOffset(off, alignof(FloatT));
-    FloatT* shared_running_energy = reinterpret_cast<FloatT*>(shared_mem + off);
+        const int sel = selected_index;
+        energy += selected_delta_e;
+        offset = static_cast<FloatT>(0);
 
-    int temp_idx = blockIdx.x;
-    int tid = threadIdx.x;
-
-    int physical = (replica_map != nullptr) ? replica_map[temp_idx] : temp_idx;
-
-    int8_t* my_spins_global = spins + physical * n_spins;
-    FloatT* my_delta_e_global = delta_e + physical * n_spins;
-    curandState* my_selection_rng = selection_rng + physical;
-
-    const FloatT* my_betas = per_replica_schedule ? (betas + temp_idx * num_sweeps) : betas;
-
-    // Load data from global memory to shared memory
-    for (int i = tid; i < n_spins; i += blockDim.x) {
-        shared_spins[i] = my_spins_global[i];
-        shared_delta_e[i] = my_delta_e_global[i];
+        // ---- ΔE update for the neighbours of the flipped spin ----
+        // CSR rows hold no diagonal and no duplicate columns (checked by the
+        // bindings), so every j ≠ sel and each is written by one thread.  The
+        // expression matches the dense update term for term.
+        const FloatT new_s_sel = static_cast<FloatT>(spins[sel]);
+        const int row_end = __ldg(&p.row_offsets[sel + 1]);
+        for (int idx = __ldg(&p.row_offsets[sel]) + tid; idx < row_end; idx += bdim) {
+            const int j = __ldg(&p.col_indices[idx]);
+            delta_e[j] -= static_cast<FloatT>(4) * static_cast<FloatT>(spins[j]) * new_s_sel *
+                          __ldg(&p.values[idx]);
+        }
+        // Neighbour j may belong to another thread, which reads delta_e[j] in
+        // the next sweep's count.  This barrier also orders the reads of
+        // selected_index above before its next write.
+        __syncthreads();
     }
 
     if (tid == 0) {
-        *shared_offset = (offsets != nullptr) ? offsets[physical] : static_cast<FloatT>(0);
-        *shared_running_energy =
-            (energies != nullptr) ? energies[physical] : static_cast<FloatT>(0);
-    }
-    __syncthreads();
-
-    // Main annealing loop
-#pragma unroll 4
-    for (int sweep = 0; sweep < num_sweeps; sweep++) {
-        FloatT beta = my_betas[sweep];
-        if (beta <= static_cast<FloatT>(0))
-            beta = static_cast<FloatT>(1.0e-10);
-        FloatT inv_beta = static_cast<FloatT>(1) / beta;
-        FloatT offset = *shared_offset;
-
-        // Pass 1: Generate thresholds and count candidates
-        if (tid == 0) {
-            *shared_count = 0;
-        }
-        __syncthreads();
-
-        const unsigned int global_sweep = sweep_offset + static_cast<unsigned int>(sweep);
-        int local_count = 0;
-        for (int i = tid; i < n_spins; i += blockDim.x) {
-            FloatT effective_delta_e = shared_delta_e[i] - offset;
-
-            // Stateless Philox RNG — no global memory read/write
-            FloatT r = philox_uniform<FloatT>(rng_seed, physical, i, global_sweep);
-            FloatT threshold;
-            if constexpr (std::is_same_v<FloatT, double>) {
-                threshold = -log(static_cast<double>(r)) * inv_beta;
-            } else {
-                threshold = -__logf(r) * inv_beta;
-            }
-
-            shared_thresholds[i] = threshold;
-
-            if (effective_delta_e <= threshold) {
-                local_count++;
-            }
-        }
-
-        atomicAdd(shared_count, local_count);
-        __syncthreads();
-
-        int total_candidates = *shared_count;
-        int selected = -1;
-
-        if (total_candidates > 0) {
-            // Pass 2: Thread 0 selects uniformly at random from ALL accepted candidates
-            if (tid == 0) {
-                float u = curand_uniform(my_selection_rng);
-                int target = min(static_cast<int>(u * total_candidates), total_candidates - 1);
-
-                int count = 0;
-                for (int i = 0; i < n_spins; ++i) {
-                    FloatT effective_delta_e = shared_delta_e[i] - offset;
-                    if (effective_delta_e <= shared_thresholds[i]) {
-                        if (count == target) {
-                            selected = i;
-                            break;
-                        }
-                        ++count;
-                    }
-                }
-
-                *shared_selected = selected;
-                if (selected >= 0) {
-                    *shared_offset = static_cast<FloatT>(0);
-                }
-            }
-            __syncthreads();
-
-            selected = *shared_selected;
-
-            if (selected >= 0) {
-                // Update running energy before flip: E_new = E_old + delta_e[selected]
-                if (tid == 0 && energies != nullptr) {
-                    *shared_running_energy += shared_delta_e[selected];
-                }
-
-                if (tid == 0) {
-                    shared_spins[selected] = -shared_spins[selected];
-                }
-                __syncthreads();
-
-                int8_t new_s_k = shared_spins[selected];
-
-                if (tid == 0) {
-                    shared_delta_e[selected] = -shared_delta_e[selected];
-                }
-                __syncthreads();
-
-                int row_start = __ldg(&row_offsets[selected]);
-                int row_end = __ldg(&row_offsets[selected + 1]);
-
-                for (int idx = row_start + tid; idx < row_end; idx += blockDim.x) {
-                    int j = __ldg(&col_indices[idx]);
-                    FloatT J_val = __ldg(&values[idx]);
-                    shared_delta_e[j] -= static_cast<FloatT>(4) *
-                                         static_cast<FloatT>(shared_spins[j]) *
-                                         static_cast<FloatT>(new_s_k) * J_val;
-                }
-            } else {
-                if (tid == 0) {
-                    *shared_offset = offset + offset_delta;
-                }
-            }
-        } else {
-            if (tid == 0) {
-                *shared_offset = offset + offset_delta;
-            }
-        }
-        __syncthreads();
-    }
-
-    // Write results back to global memory
-    for (int i = tid; i < n_spins; i += blockDim.x) {
-        my_spins_global[i] = shared_spins[i];
-        my_delta_e_global[i] = shared_delta_e[i];
-    }
-
-    // Write back running energy
-    if (tid == 0 && energies != nullptr) {
-        energies[physical] = *shared_running_energy;
-    }
-
-    // Write back persistent dynamic offset
-    if (tid == 0 && offsets != nullptr) {
-        offsets[physical] = *shared_offset;
+        if (p.energies != nullptr)
+            p.energies[slot] = energy;
+        if (p.offsets != nullptr)
+            p.offsets[slot] = offset;
     }
 }
 
@@ -316,7 +229,7 @@ __global__ void computeEnergySparseKernel(
     if (replica >= n_replicas)
         return;
 
-    const int8_t* my_spins = spins + replica * n_spins;
+    const int8_t* my_spins = spins + static_cast<size_t>(replica) * n_spins;
     extern __shared__ char shared_energy_raw[];
     FloatT* shared_energy = reinterpret_cast<FloatT*>(shared_energy_raw);
 
@@ -353,52 +266,23 @@ __global__ void computeEnergySparseKernel(
     }
 }
 
-/**
- * @brief Check if problem fits in shared memory for SMR mode.
- *
- * Computes the total dynamic shared memory required by daUpdateSparseKernel
- * for a problem of @p n_spins spins.  The caller compares this against the
- * device's per-block shared-memory limit to decide whether sparse mode is
- * feasible.
- *
- * Layout:
- *   shared_spins          [n_spins × int8_t]   (aligned to FloatT)
- *   shared_delta_e        [n_spins × FloatT]   (aligned to FloatT)
- *   shared_thresholds     [n_spins × FloatT]   (aligned to FloatT)
- *   shared_count          [1 × int]            (aligned to int)
- *   shared_selected       [1 × int]            (aligned to int)
- *   shared_offset         [1 × FloatT]         (aligned to FloatT)
- *   shared_running_energy [1 × FloatT]         (aligned to FloatT)
- *
- * @tparam FloatT  float or double
- * @param n_spins  Number of spin variables.
- * @return         Required dynamic shared memory in bytes.
- */
+// ============================================================================
+// Host-side launcher
+// ============================================================================
+
 template <typename FloatT>
-__host__ size_t getSparseSharedMemSize(int n_spins) {
-    size_t smem_size = 0;
-
-    smem_size += static_cast<size_t>(n_spins) * sizeof(int8_t);  // shared_spins
-
-    smem_size = alignOffset(smem_size, alignof(FloatT));
-    smem_size += static_cast<size_t>(n_spins) * sizeof(FloatT);  // shared_delta_e
-
-    smem_size = alignOffset(smem_size, alignof(FloatT));
-    smem_size += static_cast<size_t>(n_spins) * sizeof(FloatT);  // shared_thresholds
-
-    smem_size = alignOffset(smem_size, alignof(int));
-    smem_size += sizeof(int);  // shared_count
-
-    smem_size = alignOffset(smem_size, alignof(int));
-    smem_size += sizeof(int);  // shared_selected
-
-    smem_size = alignOffset(smem_size, alignof(FloatT));
-    smem_size += sizeof(FloatT);  // shared_offset
-
-    smem_size = alignOffset(smem_size, alignof(FloatT));
-    smem_size += sizeof(FloatT);  // shared_running_energy
-
-    return smem_size;
+void launchSparseUpdate(const SparseUpdateParams<FloatT>& params, int n_replicas, int threads,
+                        cudaStream_t stream) {
+    if (threads < 32 || threads > 1024 || threads % 32 != 0) {
+        throw std::invalid_argument(
+            "sparse update block size must be a multiple of 32 in "
+            "[32, 1024], got " +
+            std::to_string(threads));
+    }
+    if (n_replicas <= 0)
+        return;
+    daUpdateSparseKernel<FloatT><<<n_replicas, threads, 0, stream>>>(params);
+    CUDA_CHECK_LAST_ERROR();
 }
 
 // Explicit instantiations
@@ -409,16 +293,8 @@ template __global__ void computeInitialDeltaESparseKernel<double>(const int8_t*,
                                                                   const int*, const int*,
                                                                   const double*, double*, int, int);
 
-template __global__ void daUpdateSparseKernel<float>(int8_t*, float*, curandState*, const float*,
-                                                     const int*, const int*, const float*,
-                                                     const float*, float, int, int, bool,
-                                                     const int*, uint64_t, float*, unsigned int,
-                                                     float*);
-template __global__ void daUpdateSparseKernel<double>(int8_t*, double*, curandState*, const double*,
-                                                      const int*, const int*, const double*,
-                                                      const double*, double, int, int, bool,
-                                                      const int*, uint64_t, double*, unsigned int,
-                                                      double*);
+template void launchSparseUpdate<float>(const SparseUpdateParams<float>&, int, int, cudaStream_t);
+template void launchSparseUpdate<double>(const SparseUpdateParams<double>&, int, int, cudaStream_t);
 
 template __global__ void computeEnergySparseKernel<float>(const int8_t*, const float*, const int*,
                                                           const int*, const float*, float*, int,
@@ -426,8 +302,5 @@ template __global__ void computeEnergySparseKernel<float>(const int8_t*, const f
 template __global__ void computeEnergySparseKernel<double>(const int8_t*, const double*, const int*,
                                                            const int*, const double*, double*, int,
                                                            int);
-
-template size_t getSparseSharedMemSize<float>(int);
-template size_t getSparseSharedMemSize<double>(int);
 
 }  // namespace digitalannealer

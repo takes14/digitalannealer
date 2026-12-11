@@ -5,8 +5,7 @@
  * Provides a compile-time/runtime decision point for selecting:
  * - Pool vs individual cudaMalloc
  * - Philox stateless RNG vs curandState
- * - Dense-kernel launch shape (register-resident K and block size)
- * - Sparse shared-memory (SMR) sizing
+ * - Dense- and sparse-kernel launch shapes (register-resident K and block size)
  *
  * The MemoryConfig is computed once before kernel launch and threaded through
  * to the engine's allocation and kernel-launch paths.
@@ -45,11 +44,11 @@ constexpr double kVramSafetyMargin = 0.9;
 /// Conservative pool sub-allocation counts used for alignment-overhead estimates.
 /// Keep these synchronized with engine allocation sites.
 constexpr size_t kDenseDAAllocCount = 7;
-constexpr size_t kSparseDAAllocCount = 10;
+constexpr size_t kSparseDAAllocCount = 9;
 constexpr size_t kDensePTAllocCount = 13;
-constexpr size_t kSparsePTAllocCount = 14;
+constexpr size_t kSparsePTAllocCount = 13;
 constexpr size_t kDensePTStatsAllocCount = 15;
-constexpr size_t kSparsePTStatsAllocCount = 16;
+constexpr size_t kSparsePTStatsAllocCount = 15;
 
 /**
  * @brief Add per-sub-allocation alignment overhead to a base VRAM estimate.
@@ -204,7 +203,6 @@ inline size_t estimateVramSparseDA(int n_spins, int nnz, int num_reads, int num_
     total += static_cast<size_t>(num_sweeps) * sizeof(FloatT);  // d_betas
     total += M * N * sizeof(int8_t);                            // d_spins
     total += M * N * sizeof(FloatT);                            // d_delta_e
-    total += M * sizeof(curandState);                           // d_selection_rng
     total += M * sizeof(FloatT);                                // d_energies
     return total;
 }
@@ -226,7 +224,6 @@ inline size_t estimateVramSparsePT(int n_spins, int nnz, int num_replicas, int e
     total += M * sizeof(FloatT);                              // d_betas
     total += M * N * sizeof(int8_t);                          // d_spins
     total += M * N * sizeof(FloatT);                          // d_delta_e
-    total += M * sizeof(curandState);                         // d_selection_rng
     total += M * sizeof(FloatT);                              // d_energies
     total += M * sizeof(int);                                 // d_replica_map
     total += M * sizeof(curandState);                         // d_exchange_rng
@@ -357,23 +354,15 @@ inline bool preferPersistentDensePT(int reg_k, int exchange_interval) {
 }
 
 /**
- * @brief Validate sparse SMR shared-memory usage and return launch bytes.
+ * @brief Block size of the sparse update kernel for @p n_spins spins.
  *
- * @param n_spins         Problem size in spins.
- * @param smem_per_block  Device shared-memory limit per block in bytes.
- * @param problem_prefix  Prefix used before the numeric spin count in the
- *                        error message (for example "Problem size N=" or "N=").
- * @throws std::runtime_error if the sparse SMR layout exceeds the device limit.
+ * One block per replica with up to the device's 1-D block limit, warp-aligned
+ * for the block scan.  This is also the block size of the dense generic kernel
+ * (used when the register kernel cannot hold the problem), so in that case both
+ * modes draw the same random streams and flip the same spins.
  */
-template <typename FloatT>
-inline size_t validateSparseSharedMemory(int n_spins, size_t smem_per_block,
-                                         const char* problem_prefix = "Problem size N=") {
-    const size_t shared_mem_bytes = getSparseSharedMemSize<FloatT>(n_spins);
-    if (shared_mem_bytes > smem_per_block) {
-        throw std::runtime_error(std::string(problem_prefix) + std::to_string(n_spins) +
-                                 " exceeds shared memory capacity for sparse SMR mode.");
-    }
-    return shared_mem_bytes;
+inline int sparseUpdateThreads(const cudaDeviceProp& prop, int n_spins) {
+    return alignDenseUpdateThreads(choose_threads_for_spin_kernels(prop, n_spins));
 }
 
 /**

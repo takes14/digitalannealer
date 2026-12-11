@@ -201,7 +201,7 @@ class TestRngLargeN:
 
 @SKIP_CUDA
 class TestRngLargeNSparse:
-    """Verify RNG works in sparse mode for sizes that fit in shared memory."""
+    """Verify RNG determinism and seed sensitivity in sparse mode."""
 
     @pytest.mark.parametrize("n_spins", [100, 500])
     def test_determinism_sparse(self, n_spins):

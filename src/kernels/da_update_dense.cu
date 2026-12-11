@@ -149,11 +149,11 @@ __device__ __forceinline__ void applyCouplingUpdate(FloatT& de, FloatT j_val, ui
 // ============================================================================
 
 /**
- * @brief Initialize cuRAND states for per-replica exchange/selection RNG.
+ * @brief Initialize cuRAND states for per-replica PT exchange RNG.
  *
  * Each thread initializes one curandState with the given @p seed and its
- * global thread index as the sequence offset.  Used by the PT exchange and the
- * sparse kernels; the dense update kernels are stateless.
+ * global thread index as the sequence offset.  Used by the PT exchange; the
+ * dense and sparse update kernels are stateless.
  *
  * Grid/Block: caller-determined; must collectively cover [0, n_states).
  */

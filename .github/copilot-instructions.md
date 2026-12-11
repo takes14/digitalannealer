@@ -9,7 +9,7 @@
 - Core Engine + Python Binding split: Python frontend validates/normalizes input; PyBind11 bindings convert to C++ types and drop the GIL; C++ engine drives schedule; CUDA kernels do compute.
 - Execution model is schedule-driven monolithic kernel: host builds beta/duration schedule once per call, uploads to VRAM, launches a single kernel for the full num_sweeps loop. Do not add Python-level per-sweep kernel launches.
 - Parallel Tempering uses zero-copy swaps via replica index maps—do not move spin buffers; keep swaps inside GPU logic.
-- Dense vs Sparse: dense interaction matrix for large fully-connected graphs; CSR + shared-memory resident path for sparse up to SM limits; runtime may override requested sparse mode when too large.
+- Dense vs Sparse: dense interaction matrix for fully-connected graphs; CSR path for sparse graphs with spins/ΔE in global memory (bounded by VRAM and by int32 CSR indices). The `sparse` flag selects the mode; there is no automatic switching.
 - Dynamic Offset: rejection increases offset; successful flip resets offset; keep this behavior in kernels/engines.
 
 ## Layout highlights
@@ -30,7 +30,7 @@
 - Maintain dimod-compatible API: accept dict/NumPy for h/J/Q; return dimod.SampleSet.
 - Preserve GPU residency: avoid host/device thrash and Python hot loops; keep annealing/replica-exchange inside C++/CUDA flow.
 - Keep VRAM pre-checks and clear MemoryError messages before launching kernels; pool allocations are contiguous.
-- Respect differential update logic in dense kernels and shared-memory residency in sparse kernels; fall back gracefully when N exceeds SM capacity.
+- Respect differential update logic in both kernels; the sparse kernel shares the dense generic kernel's acceptance draws, block scan and selection (`da_sweep_common.cuh`) and must stay bit-identical to it.
 - Parallelism mapping: blockIdx.x per replica; threadIdx.x over spins; time loop inside kernel only.
 - Dynamic Offset and candidate selection rules must stay intact (choose uniformly among negative ΔE candidates; offset increases on rejection).
 

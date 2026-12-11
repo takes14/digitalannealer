@@ -10,16 +10,17 @@
  * with the user-provided or resolved base seed as the key.  Two addressing
  * schemes are used:
  *
- * 1. philox_uniform() (spin initialization, sparse kernels) goes through
+ * 1. philox_uniform() (spin initialization) goes through
  *    cuRAND's state API with
  *      subsequence = {domain (1 bit), replica (31 bits), spin (32 bits)}
  *      offset      = sweep
  *    so every (domain, replica, spin, sweep) address has its own stream.
- *    Initialization and acceptance use disjoint subsequence ranges.
+ *    Initialization sets the top bit, so its subsequences stay disjoint
+ *    from the Acceptance domain, which no kernel uses at present.
  *
- * 2. philox4_block() (dense update kernels) calls the Philox round function
- *    directly on a counter {x, y, z, w} and uses all four outputs.  The top
- *    byte of y holds a PhiloxTag, which keeps the dense acceptance and
+ * 2. philox4_block() (dense and sparse update kernels) calls the Philox
+ *    round function directly on a counter {x, y, z, w} and uses all four
+ *    outputs.  The top byte of y holds a PhiloxTag, which keeps the acceptance and
  *    selection streams apart from each other; the remaining words address
  *    (sweep or sweep block, element group, thread, replica) for acceptance
  *    draws and (sweep, replica) for the candidate-selection word.
@@ -73,9 +74,8 @@ __device__ __forceinline__ FloatT philox_uniform(uint64_t seed, int replica, int
     // curand_Philox4x32_10 is available in cuRAND device API.
     // We use the curand device API's Philox type directly.
     curandStatePhilox4_32_10_t state;
-    // Keep the acceptance address unchanged, including replay within a sweep
-    // and sweep offsets across PT intervals. Initialization sets the unused
-    // high bit so it cannot overlap any acceptance subsequence.
+    // Initialization sets the unused high bit, so its subsequences cannot
+    // overlap the Acceptance domain (the default; no kernel draws from it now).
     const unsigned long long subsequence =
         static_cast<unsigned long long>(domain) | (static_cast<unsigned long long>(replica) << 32) |
         static_cast<unsigned long long>(static_cast<unsigned int>(spin));
@@ -89,11 +89,11 @@ __device__ __forceinline__ FloatT philox_uniform(uint64_t seed, int replica, int
 }
 
 // ----------------------------------------------------------------------------
-// Direct Philox block generation (dense DA hot path)
+// Direct Philox block generation (DA update hot path)
 // ----------------------------------------------------------------------------
 
 /**
- * @brief Counter-word tags for the direct Philox addressing used by the dense kernels.
+ * @brief Counter-word tags for the direct Philox addressing used by the update kernels.
  *
  * The tag occupies bits 24..31 of counter word y.  philox_uniform() leaves y at
  * zero for every sweep below 2^34 (y holds the high half of sweep / 4), so tagged

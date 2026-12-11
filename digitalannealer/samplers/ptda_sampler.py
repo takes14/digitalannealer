@@ -28,9 +28,11 @@ class PTDASampler(BaseSampler):
     Supports two modes:
         - Dense mode (default): Uses dense interaction matrix. Best for fully-connected
           or near-fully-connected graphs.
-        - Sparse mode: Uses CSR (Compressed Sparse Row) format with Shared Memory Resident
-          (SMR) architecture. Best for sparse graphs. Problem size is limited by GPU
-          shared memory capacity (varies by GPU model).
+        - Sparse mode: Uses CSR (Compressed Sparse Row) format. A flip updates only
+          the neighbors of the flipped spin and memory grows with N + nnz instead of
+          N². Problem size is limited by GPU memory and by the 32-bit CSR indices:
+          fewer than 2**31 stored entries (each coupling is stored twice). Best for
+          large sparse graphs.
 
     Example:
         >>> sampler = PTDASampler()
@@ -172,10 +174,11 @@ class PTDASampler(BaseSampler):
                 debugging/inspection (default: False).
             offset_delta: Dynamic offset increment on rejection (default: 0.1).
             seed: Random seed. Overrides the sampler's seed if provided.
-            sparse: If True, use sparse CSR mode with Shared Memory Resident (SMR)
-                architecture. Best for sparse graphs. Problem size is limited by GPU
-                shared memory capacity (typically a few thousand spins). If False
-                (default), use dense mode which is better for fully-connected graphs.
+            sparse: If True, use sparse CSR mode: memory grows with N + nnz and a flip
+                updates only the flipped spin's neighbors, so it suits large sparse
+                graphs (limited by GPU memory and by fewer than 2**31 stored CSR
+                entries; each coupling is stored twice). If False (default), use
+                dense mode, which is faster for small or densely connected problems.
             dtype: Data type for computation. Currently only np.float32 is supported;
                 specifying other dtypes raises ValueError.
             **kwargs: Additional parameters. Unknown keys are ignored with a warning
@@ -186,8 +189,7 @@ class PTDASampler(BaseSampler):
 
         Raises:
             ValueError: If input validation fails.
-            RuntimeError: If GPU memory is insufficient or problem exceeds
-                shared memory capacity (sparse mode only).
+            RuntimeError: If GPU memory is insufficient.
         """
         # Validate input and prepare dtype/seed
         dtype, effective_seed = self._validate_and_prepare_inputs(h, J, dtype, seed)
@@ -364,7 +366,7 @@ class PTDASampler(BaseSampler):
         """Run sparse CSR mode Parallel Tempering sampling with optional beta adaptation.
 
         This method normalizes input to CSR format, optionally adapts the beta schedule
-        using short CPU pre-runs (dense fallback), then calls the CUDA sparse PT backend.
+        using short sparse PT pre-runs, then calls the CUDA sparse PT backend.
         All replica updates and exchange decisions are performed on the GPU.
 
         Args:
@@ -386,11 +388,10 @@ class PTDASampler(BaseSampler):
             dimod.SampleSet with samples, energies, and PT-specific info.
 
         Notes:
-            Sparse mode uses Shared Memory Resident (SMR) architecture: spins and delta_E
-            are loaded into GPU shared memory at kernel start and all updates are performed
-            there for fast random access. This constrains the problem size to what fits in
-            GPU shared memory (typically N <= 4000 spins; device-dependent).
-            Beta adaptation uses dense CPU fallback (short rounds only).
+            Spins and delta_E stay in GPU global memory; a flip updates only the CSR
+            neighbors of the flipped spin, so the problem size is limited only by GPU
+            memory. Beta adaptation collects exchange statistics with the sparse GPU
+            path (CPU fallback only when the CUDA extension is unavailable).
             Memory usage: O(nnz + n*num_replicas) for model and replica states.
         """
         h_dense, row_offsets, col_indices, values, var_labels = (

@@ -169,14 +169,18 @@ Dense vs Sparse Mode
 --------------------
 
 By default the dense interaction matrix is used.  For sparse graphs, pass
-``sparse=True`` to take advantage of the CSR-based shared-memory kernel:
+``sparse=True`` to use the CSR-based kernel:
 
 .. code-block:: python
 
    result = sampler.sample_ising(h, J, num_sweeps=1000, sparse=True)
 
-Sparse mode is limited by GPU shared-memory capacity and is best suited
-for problems where most variable pairs have no interaction.
+Sparse mode stores only the nonzero couplings, so memory grows with the
+number of variables plus the number of couplings rather than its square.
+It is best suited for large problems where most variable pairs have no
+interaction; for small problems (up to a few thousand variables) dense mode
+is usually faster.  Coupling indices are 32-bit, so the number of stored
+CSR entries (each coupling is stored twice) must stay below 2\ :sup:`31`.
 
 Working with Results
 --------------------

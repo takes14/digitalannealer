@@ -26,7 +26,7 @@ namespace digitalannealer {
 // =============================================================================
 
 /**
- * @brief Initialize cuRAND states for per-replica selection/exchange RNG.
+ * @brief Initialize cuRAND states for per-replica PT exchange RNG.
  * (Per-spin RNG states are no longer needed — Philox is stateless.)
  */
 __global__ void initRngStates(curandState* states, int num_states, uint64_t seed);
@@ -196,51 +196,74 @@ void launchDenseEnergy(const int8_t* spins, const FloatT* h, const FloatT* J, Fl
 
 // =============================================================================
 // Sparse mode kernels (defined in da_update_sparse.cu)
+//
+// The kernel declarations below repeat the definitions' __restrict__
+// qualifiers exactly.  da_update_sparse.cu includes this header, and with
+// relocatable device code a mismatch makes the launches from the engines fail
+// with "invalid device function".
 // =============================================================================
 
 /**
  * @brief Compute initial delta_E for all spins (sparse CSR mode)
  */
 template <typename FloatT>
-__global__ void computeInitialDeltaESparseKernel(const int8_t* spins, const FloatT* h,
-                                                 const int* row_offsets, const int* col_indices,
-                                                 const FloatT* values, FloatT* delta_e, int n_spins,
-                                                 int n_replicas);
+__global__ void computeInitialDeltaESparseKernel(
+    const int8_t* __restrict__ spins, const FloatT* __restrict__ h,
+    const int* __restrict__ row_offsets, const int* __restrict__ col_indices,
+    const FloatT* __restrict__ values, FloatT* __restrict__ delta_e, int n_spins, int n_replicas);
 
 /**
- * @brief Main DA update kernel for sparse CSR mode (optimised).
+ * @brief Arguments of the sparse update kernel.
  *
- * Key changes from original:
- * - No curandState* rng_states parameter (Philox stateless RNG)
- * - Added rng_seed (uint64_t) parameter
- * - Added energies pointer for incremental per-replica energy tracking
- *   (used by PT engine; pass nullptr to disable tracking)
- * - Added sweep_offset for Philox RNG continuity across kernel re-launches
- * - Added offsets pointer for persistent dynamic offset across kernel re-launches
+ * Same fields and semantics as DenseUpdateParams for one read (no batching
+ * along grid y), with the couplings given as a symmetric CSR matrix without
+ * diagonal entries or duplicate columns.
+ *
+ * @var row_offsets  CSR row pointers [n_spins + 1].
+ * @var col_indices  CSR column indices [nnz].
+ * @var values       CSR coupling values [nnz].
  */
 template <typename FloatT>
-__global__ void daUpdateSparseKernel(int8_t* spins, FloatT* delta_e, curandState* selection_rng,
-                                     const FloatT* h, const int* row_offsets,
-                                     const int* col_indices, const FloatT* values,
-                                     const FloatT* betas, FloatT offset_delta, int n_spins,
-                                     int num_sweeps, bool per_replica_schedule,
-                                     const int* replica_map, uint64_t rng_seed, FloatT* energies,
-                                     unsigned int sweep_offset = 0, FloatT* offsets = nullptr);
+struct SparseUpdateParams {
+    int8_t* spins = nullptr;
+    FloatT* delta_e = nullptr;
+    const int* row_offsets = nullptr;
+    const int* col_indices = nullptr;
+    const FloatT* values = nullptr;
+    const FloatT* betas = nullptr;
+    FloatT offset_delta = FloatT(0);
+    int n_spins = 0;
+    int num_sweeps = 0;
+    bool per_replica_schedule = false;
+    const int* replica_map = nullptr;
+    uint64_t rng_seed = 0;
+    FloatT* energies = nullptr;
+    unsigned int sweep_offset = 0;
+    FloatT* offsets = nullptr;
+};
+
+/**
+ * @brief Launch the sparse DA update for @p n_replicas temperature indices.
+ *
+ * Spins and ΔE stay in global memory, so any N that fits in VRAM runs.  From
+ * the same state, seed and block size the result equals the dense generic
+ * kernel (launchDenseUpdate with reg_k = 0) on the dense form of the matrix.
+ *
+ * @param threads  Block size (multiple of 32, at most 1024).
+ * @throws std::invalid_argument if @p threads violates the above.
+ */
+template <typename FloatT>
+void launchSparseUpdate(const SparseUpdateParams<FloatT>& params, int n_replicas, int threads,
+                        cudaStream_t stream);
 
 /**
  * @brief Compute energy for all replicas (sparse CSR mode)
  */
 template <typename FloatT>
-__global__ void computeEnergySparseKernel(const int8_t* spins, const FloatT* h,
-                                          const int* row_offsets, const int* col_indices,
-                                          const FloatT* values, FloatT* energies, int n_spins,
-                                          int n_replicas);
-
-/**
- * @brief Get shared memory size required for sparse SMR kernel
- */
-template <typename FloatT>
-__host__ size_t getSparseSharedMemSize(int n_spins);
+__global__ void computeEnergySparseKernel(
+    const int8_t* __restrict__ spins, const FloatT* __restrict__ h,
+    const int* __restrict__ row_offsets, const int* __restrict__ col_indices,
+    const FloatT* __restrict__ values, FloatT* __restrict__ energies, int n_spins, int n_replicas);
 
 // =============================================================================
 // PT-specific kernels (defined in pt_exchange.cu)

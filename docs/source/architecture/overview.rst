@@ -42,10 +42,10 @@ Dense vs Sparse Kernels
 
 - **Dense** — full :math:`N \times N` interaction matrix; best for
   fully-connected or near-fully-connected graphs.
-- **Sparse** — CSR format with a shared-memory resident path; efficient
-  when the number of interactions is much smaller than :math:`N^2`.
-  The runtime may override a sparse request when the problem exceeds
-  shared-memory limits.
+- **Sparse** — CSR format with spins and :math:`\Delta E` in global
+  memory; a flip updates only the flipped spin's neighbours, so memory grows
+  with :math:`N + \mathrm{nnz}` instead of :math:`N^2`.  Efficient for large
+  graphs where the number of interactions is much smaller than :math:`N^2`.
 
 Reference Documents
 -------------------

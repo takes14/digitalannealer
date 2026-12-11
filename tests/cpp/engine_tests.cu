@@ -29,6 +29,7 @@ namespace {
 using digitalannealer::DenseUpdateParams;
 using digitalannealer::initRngStates;
 using digitalannealer::initSpinsKernel;
+using digitalannealer::SparseUpdateParams;
 
 // Advance a specific RNG state index (single-thread) to mirror expected consumption patterns in
 // tests
@@ -447,6 +448,236 @@ std::string variantName(const DenseVariant& v) {
            " N=" + std::to_string(v.n_spins);
 }
 
+/// Symmetric CSR matrix (no diagonal, sorted columns) and its dense form.
+template <typename FloatT>
+struct SparseCouplings {
+    std::vector<int> row_offsets, col_indices;
+    std::vector<FloatT> values, dense;
+};
+
+/// Random couplings in which each pair i < j is present with probability
+/// @p density; spin 0 is left without neighbours.
+template <typename FloatT>
+SparseCouplings<FloatT> randomSparseCouplings(int n, double density, std::mt19937& gen) {
+    std::bernoulli_distribution present(density);
+    std::normal_distribution<double> normal(0.0, 1.0);
+    SparseCouplings<FloatT> c;
+    c.dense.assign(static_cast<size_t>(n) * n, FloatT(0));
+    for (int i = 1; i < n; ++i) {
+        for (int j = i + 1; j < n; ++j) {
+            if (!present(gen))
+                continue;
+            const auto v = static_cast<FloatT>(normal(gen));
+            c.dense[static_cast<size_t>(i) * n + j] = v;
+            c.dense[static_cast<size_t>(j) * n + i] = v;
+        }
+    }
+    c.row_offsets.push_back(0);
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < n; ++j) {
+            const FloatT v = c.dense[static_cast<size_t>(i) * n + j];
+            if (v != FloatT(0)) {
+                c.col_indices.push_back(j);
+                c.values.push_back(v);
+            }
+        }
+        c.row_offsets.push_back(static_cast<int>(c.col_indices.size()));
+    }
+    return c;
+}
+
+/**
+ * The sparse kernel must reproduce the dense generic kernel bit for bit from
+ * the same state, seed and block size: both use the same acceptance draws,
+ * scan and selection word, and the CSR update applies the dense update term
+ * for every non-zero coupling (the zero ones leave ΔE unchanged).  The dense
+ * generic kernel is checked against the exact parallel-trial distribution
+ * (EveryDenseKernelVariantMatchesTransitionProbabilities), so this pins the
+ * sparse transition kernel to it as well.
+ *
+ * The sparse run is split PT-style into uneven rounds with a replica map and
+ * per-temperature schedules; the dense run is one launch.  Final ΔE and
+ * energies must also match a host recomputation from the final spins.
+ */
+template <typename FloatT>
+void checkSparseMatchesDenseGeneric(int n, int threads, double density, uint64_t seed) {
+    constexpr int R = 6;
+    const int replica_map[R] = {3, 0, 5, 1, 4, 2};
+    const std::vector<int> rounds = {5, 3, 8, 1, 11, 9, 2, 61};
+    int total_sweeps = 0;
+    for (int len : rounds)
+        total_sweeps += len;
+
+    std::mt19937 gen(static_cast<uint32_t>(seed));
+    std::normal_distribution<double> normal(0.0, 1.0);
+    const SparseCouplings<FloatT> c = randomSparseCouplings<FloatT>(n, density, gen);
+    std::vector<FloatT> h(n);
+    for (int i = 0; i < n; ++i)
+        h[i] = static_cast<FloatT>(0.5 * normal(gen));
+    auto schedule = [&](int sweeps) {
+        std::vector<FloatT> betas(static_cast<size_t>(R) * sweeps);
+        for (int t = 0; t < R; ++t) {
+            std::fill_n(betas.begin() + static_cast<size_t>(t) * sweeps, sweeps,
+                        static_cast<FloatT>(0.2 + 0.4 * t));
+        }
+        return betas;
+    };
+
+    const size_t state_size = static_cast<size_t>(R) * n;
+    DeviceBuffer<int8_t> d_spins(state_size);
+    DeviceBuffer<FloatT> d_delta_e(state_size), d_h(n), d_J(c.dense.size());
+    DeviceBuffer<int> d_rows(c.row_offsets.size()), d_cols(c.col_indices.size()), d_map(R);
+    DeviceBuffer<FloatT> d_vals(c.values.size());
+    DeviceBuffer<FloatT> d_betas(static_cast<size_t>(R) * total_sweeps), d_energies(R),
+        d_offsets(R);
+    ASSERT_TRUE(d_spins.ok() && d_delta_e.ok() && d_h.ok() && d_J.ok() && d_rows.ok() &&
+                d_cols.ok() && d_map.ok() && d_vals.ok() && d_betas.ok() && d_energies.ok() &&
+                d_offsets.ok());
+    ASSERT_EQ(cudaSuccess, d_h.upload(h));
+    ASSERT_EQ(cudaSuccess, d_J.upload(c.dense));
+    ASSERT_EQ(cudaSuccess, d_rows.upload(c.row_offsets));
+    ASSERT_EQ(cudaSuccess, d_cols.upload(c.col_indices));
+    ASSERT_EQ(cudaSuccess, d_vals.upload(c.values));
+    ASSERT_EQ(cudaSuccess, d_map.upload(std::vector<int>(replica_map, replica_map + R)));
+
+    std::vector<int8_t> initial_spins;
+    struct Result {
+        std::vector<int8_t> spins;
+        std::vector<FloatT> delta_e, energies, offsets;
+    };
+    // Same initial state for both runs: spins, ΔE and energies from the dense kernels.
+    auto reset = [&]() {
+        initSpinsKernel<<<R, 32>>>(d_spins.get(), n, R, seed);
+        ASSERT_EQ(cudaSuccess, d_spins.download(initial_spins));
+        digitalannealer::launchInitialDeltaE<FloatT>(d_spins.get(), d_h.get(), d_J.get(),
+                                                     d_delta_e.get(), n, R, nullptr);
+        digitalannealer::launchDenseEnergy<FloatT>(d_spins.get(), d_h.get(), d_J.get(),
+                                                   d_energies.get(), n, R, nullptr);
+        ASSERT_EQ(cudaSuccess, d_offsets.upload(std::vector<FloatT>(R, FloatT(0))));
+    };
+    auto collect = [&](Result& out) {
+        ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+        ASSERT_EQ(cudaSuccess, d_spins.download(out.spins));
+        ASSERT_EQ(cudaSuccess, d_delta_e.download(out.delta_e));
+        ASSERT_EQ(cudaSuccess, d_energies.download(out.energies));
+        ASSERT_EQ(cudaSuccess, d_offsets.download(out.offsets));
+    };
+
+    Result dense, sparse;
+    reset();
+    if (::testing::Test::HasFatalFailure())
+        return;
+    {
+        ASSERT_EQ(cudaSuccess, d_betas.upload(schedule(total_sweeps)));
+        DenseUpdateParams<FloatT> update;
+        update.spins = d_spins.get();
+        update.delta_e = d_delta_e.get();
+        update.J = d_J.get();
+        update.betas = d_betas.get();
+        update.offset_delta = FloatT(0.2);
+        update.n_spins = n;
+        update.num_sweeps = total_sweeps;
+        update.per_replica_schedule = true;
+        update.replica_map = d_map.get();
+        update.rng_seed = seed;
+        update.energies = d_energies.get();
+        update.offsets = d_offsets.get();
+        digitalannealer::launchDenseUpdate<FloatT>(update, R, threads, /*reg_k=*/0, nullptr);
+    }
+    collect(dense);
+    if (::testing::Test::HasFatalFailure())
+        return;
+
+    reset();
+    if (::testing::Test::HasFatalFailure())
+        return;
+    unsigned int done = 0;
+    for (int len : rounds) {
+        ASSERT_EQ(cudaSuccess, d_betas.upload(schedule(len)));
+        SparseUpdateParams<FloatT> update;
+        update.spins = d_spins.get();
+        update.delta_e = d_delta_e.get();
+        update.row_offsets = d_rows.get();
+        update.col_indices = d_cols.get();
+        update.values = d_vals.get();
+        update.betas = d_betas.get();
+        update.offset_delta = FloatT(0.2);
+        update.n_spins = n;
+        update.num_sweeps = len;
+        update.per_replica_schedule = true;
+        update.replica_map = d_map.get();
+        update.rng_seed = seed;
+        update.energies = d_energies.get();
+        update.sweep_offset = done;
+        update.offsets = d_offsets.get();
+        digitalannealer::launchSparseUpdate<FloatT>(update, R, threads, nullptr);
+        done += static_cast<unsigned int>(len);
+    }
+    collect(sparse);
+    if (::testing::Test::HasFatalFailure())
+        return;
+
+    EXPECT_EQ(dense.spins, sparse.spins);
+    EXPECT_EQ(dense.delta_e, sparse.delta_e);
+    EXPECT_EQ(dense.energies, sparse.energies);
+    EXPECT_EQ(dense.offsets, sparse.offsets);
+    EXPECT_NE(sparse.spins, initial_spins) << "the run should flip some spins";
+
+    const double tol = std::is_same_v<FloatT, float> ? 1e-3 : 1e-9;
+    for (int r = 0; r < R; ++r) {
+        const int8_t* s = sparse.spins.data() + static_cast<size_t>(r) * n;
+        const std::vector<double> de = hostDeltaE(h, c.dense, s, n);
+        for (int i = 0; i < n; ++i) {
+            ASSERT_NEAR(sparse.delta_e[static_cast<size_t>(r) * n + i], de[i],
+                        tol * (1.0 + std::abs(de[i])))
+                << "replica " << r << " spin " << i;
+        }
+        const double e = hostEnergy(h, c.dense, s, n);
+        EXPECT_NEAR(sparse.energies[r], e, tol * (1.0 + std::abs(e))) << "replica " << r;
+    }
+}
+
+/// Ferromagnetic ring of @p n spins (J = −1) with a weak alternating field.
+struct RingProblem {
+    std::vector<float> h;
+    std::vector<int> row_offsets, col_indices;
+    std::vector<float> values;
+};
+
+RingProblem makeRing(int n) {
+    RingProblem p;
+    p.h.resize(n);
+    p.row_offsets.push_back(0);
+    for (int i = 0; i < n; ++i) {
+        p.h[i] = (i % 2 == 0) ? 0.05f : -0.05f;
+        int a = (i + n - 1) % n;
+        int b = (i + 1) % n;
+        if (a > b)
+            std::swap(a, b);
+        p.col_indices.push_back(a);
+        p.col_indices.push_back(b);
+        p.values.push_back(-1.0f);
+        p.values.push_back(-1.0f);
+        p.row_offsets.push_back(static_cast<int>(p.col_indices.size()));
+    }
+    return p;
+}
+
+/// Host energy of @p s for a ring problem, in double precision.
+double ringEnergy(const RingProblem& p, const int8_t* s) {
+    const int n = static_cast<int>(p.h.size());
+    double e = 0.0;
+    for (int i = 0; i < n; ++i) {
+        e += static_cast<double>(p.h[i]) * s[i];
+        for (int k = p.row_offsets[i]; k < p.row_offsets[i + 1]; ++k) {
+            const int j = p.col_indices[k];
+            if (i < j)
+                e += static_cast<double>(p.values[k]) * s[i] * s[j];
+        }
+    }
+    return e;
+}
+
 }  // namespace
 
 TEST(DAEngineTest, SampleReturnsSpinsAndEnergy) {
@@ -812,6 +1043,44 @@ TEST(DAEngineTest, DenseUpdateLauncherRejectsInvalidLaunchShapes) {
     update_d.n_spins = 100;
     // double has no K=16 instantiation.
     EXPECT_THROW(launchDenseUpdate<double>(update_d, 1, /*threads=*/32, 16, nullptr),
+                 std::invalid_argument);
+}
+
+TEST(DAEngineTest, SparseUpdateMatchesDenseGenericKernel) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device not available";
+    }
+    // Sizes below one warp, not a multiple of the block, and several spins per thread.
+    struct Case {
+        int n;
+        int threads;
+        double density;
+    };
+    const Case cases[] = {{5, 32, 0.6}, {100, 32, 0.1}, {777, 256, 0.02}, {3000, 1024, 0.003}};
+    uint64_t seed = 12001;
+    for (const Case& c : cases) {
+        SCOPED_TRACE("N=" + std::to_string(c.n) + " threads=" + std::to_string(c.threads));
+        {
+            SCOPED_TRACE("float");
+            checkSparseMatchesDenseGeneric<float>(c.n, c.threads, c.density, seed++);
+        }
+        {
+            SCOPED_TRACE("double");
+            checkSparseMatchesDenseGeneric<double>(c.n, c.threads, c.density, seed++);
+        }
+    }
+}
+
+TEST(DAEngineTest, SparseUpdateLauncherRejectsInvalidBlockSizes) {
+    // Validation happens before any launch, so no device buffers are needed.
+    SparseUpdateParams<float> update;
+    update.n_spins = 100;
+    using digitalannealer::launchSparseUpdate;
+    EXPECT_THROW(launchSparseUpdate<float>(update, 1, /*threads=*/48, nullptr),
+                 std::invalid_argument);
+    EXPECT_THROW(launchSparseUpdate<float>(update, 1, /*threads=*/0, nullptr),
+                 std::invalid_argument);
+    EXPECT_THROW(launchSparseUpdate<float>(update, 1, /*threads=*/2048, nullptr),
                  std::invalid_argument);
 }
 
@@ -1758,62 +2027,59 @@ TEST(MemoryStrategyTest, SparsePTVramMonotonicInNnz) {
 }
 
 // =============================================================================
-// Sparse shared memory limit exceeded
+// Sparse problems far beyond the old shared-memory limit (~5,400 float spins)
 // =============================================================================
 
-TEST(DAEngineTest, SparseSharedMemoryLimitThrowsForLargeN) {
+TEST(DAEngineTest, SparseRunsProblemsBeyondSharedMemory) {
     if (!has_cuda_device()) {
         GTEST_SKIP() << "CUDA device not available";
     }
 
-    // N=100000 will certainly exceed shared memory capacity for sparse SMR.
-    // Dummy arrays are intentionally undersized: the shared memory check
-    // (getSparseSharedMemSize) depends only on n_spins and fires before any
-    // CSR data is accessed, so the actual array contents are irrelevant.
     constexpr int N = 100000;
-    constexpr int nnz = 4;
-    float h_dummy[1] = {0.0f};
-    int row_offsets_dummy[2] = {0, nnz};
-    int col_indices_dummy[nnz] = {0, 1, 2, 3};
-    float values_dummy[nnz] = {1.0f, 1.0f, 1.0f, 1.0f};
-    float betas_dummy[1] = {1.0f};
-    int8_t samples_dummy[1] = {0};
-    float energies_dummy[1] = {0.0f};
+    constexpr int kReads = 2;
+    constexpr int kSweeps = 2000;
+    const RingProblem ring = makeRing(N);
+    std::vector<float> betas(kSweeps);
+    for (int s = 0; s < kSweeps; ++s)
+        betas[s] = 0.5f + 4.5f * s / (kSweeps - 1);
+    std::vector<int8_t> samples(static_cast<size_t>(kReads) * N);
+    std::vector<float> energies(kReads);
 
-    EXPECT_THROW(
-        {
-            digitalannealer::da_sample_sparse_gpu<float>(
-                h_dummy, row_offsets_dummy, col_indices_dummy, values_dummy, betas_dummy, N, nnz,
-                /*num_sweeps=*/1, /*num_reads=*/1,
-                /*offset_delta=*/0.0f, /*seed=*/42, samples_dummy, energies_dummy);
-        },
-        std::runtime_error);
+    digitalannealer::da_sample_sparse_gpu<float>(
+        ring.h.data(), ring.row_offsets.data(), ring.col_indices.data(), ring.values.data(),
+        betas.data(), N, static_cast<int>(ring.values.size()), kSweeps, kReads,
+        /*offset_delta=*/0.5f, /*seed=*/42, samples.data(), energies.data());
+
+    for (int r = 0; r < kReads; ++r) {
+        const int8_t* s = samples.data() + static_cast<size_t>(r) * N;
+        EXPECT_NEAR(energies[r], ringEnergy(ring, s), 1e-2) << "read " << r;
+        // A random state has energy ≈ 0; 2000 flips must lower it.
+        EXPECT_LT(energies[r], -1000.0f) << "read " << r;
+    }
 }
 
-TEST(PTEngineTest, SparseSharedMemoryLimitThrowsForLargeN) {
+TEST(PTEngineTest, SparseRunsProblemsBeyondSharedMemory) {
     if (!has_cuda_device()) {
         GTEST_SKIP() << "CUDA device not available";
     }
 
-    // Same rationale as the DA test above: shared memory check fires before
-    // any CSR data access, so minimal dummy arrays are sufficient.
     constexpr int N = 100000;
-    constexpr int nnz = 4;
-    float h_dummy[1] = {0.0f};
-    int row_offsets_dummy[2] = {0, nnz};
-    int col_indices_dummy[nnz] = {0, 1, 2, 3};
-    float values_dummy[nnz] = {1.0f, 1.0f, 1.0f, 1.0f};
-    float betas_dummy[2] = {0.5f, 1.0f};
-    int8_t samples_dummy[1] = {0};
-    float energies_dummy[1] = {0.0f};
+    constexpr int kReplicas = 4;
+    constexpr int kReads = 2;
+    const RingProblem ring = makeRing(N);
+    const float betas[kReplicas] = {0.5f, 1.0f, 2.0f, 4.0f};
+    std::vector<int8_t> samples(static_cast<size_t>(kReads) * N);
+    std::vector<float> energies(kReads);
 
-    EXPECT_THROW(
-        {
-            digitalannealer::pt_sample_sparse_gpu<float>(
-                h_dummy, row_offsets_dummy, col_indices_dummy, values_dummy, betas_dummy, N, nnz,
-                /*num_replicas=*/2, /*num_sweeps=*/1,
-                /*num_reads=*/1, /*exchange_interval=*/1,
-                /*offset_delta=*/0.0f, /*seed=*/42, samples_dummy, energies_dummy);
-        },
-        std::runtime_error);
+    digitalannealer::pt_sample_sparse_gpu<float>(
+        ring.h.data(), ring.row_offsets.data(), ring.col_indices.data(), ring.values.data(), betas,
+        N, static_cast<int>(ring.values.size()), kReplicas, /*num_sweeps=*/2000, kReads,
+        /*exchange_interval=*/50, /*offset_delta=*/0.5f, /*seed=*/42, samples.data(),
+        energies.data());
+
+    for (int r = 0; r < kReads; ++r) {
+        const int8_t* s = samples.data() + static_cast<size_t>(r) * N;
+        EXPECT_NEAR(energies[r], ringEnergy(ring, s), 1e-2) << "read " << r;
+        EXPECT_LT(energies[r], -1000.0f) << "read " << r;
+    }
 }

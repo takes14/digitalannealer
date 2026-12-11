@@ -42,6 +42,7 @@ digital_annealer/
 │   ├── kernels/
 │   │   ├── da_update_dense.cu
 │   │   ├── da_update_sparse.cu
+│   │   ├── da_sweep_common.cuh   # acceptance draws, block scan, selection shared by dense/sparse
 │   │   ├── pt_exchange.cu
 │   │   └── pt_exchange_pair.cuh  # exchange decision shared by every PT path
 │   └── utils/
@@ -116,7 +117,7 @@ The Python layer provides dimod-compatible user APIs and delegates compute-heavy
 
 - If `digitalannealer._core` import fails, samplers use pure Python/NumPy CPU implementations.
 - In sparse API mode under this fallback, samplers warn and run a dense CPU fallback path.
-- If CUDA backend exists but sparse shared-memory limits are exceeded, the backend raises a runtime error (no implicit sparse→dense GPU fallback).
+- With the CUDA backend, sparse mode is bounded only by VRAM; insufficient VRAM raises a runtime error (no implicit sparse→dense GPU fallback).
 
 ### 2.2 C++/CUDA Layer (Backend)
 
@@ -141,21 +142,21 @@ The backend is split into bindings, engine orchestration, and kernel compute lay
 - **Core orchestration files:**
     - `da_engine.cu`: dense/sparse DA entry points (`da_sample_gpu`, `da_sample_sparse_gpu`)
     - `pt_engine.cu`: dense/sparse PT entry points and GPU exchange-stat collection
-    - `memory_strategy.h`: VRAM estimation, dense kernel launch shape, sparse shared-memory validation
-    - `seed_constants.h`: seed resolution and independent PT/selection/exchange seed derivation
+    - `memory_strategy.h`: VRAM estimation, dense and sparse kernel launch shapes
+    - `seed_constants.h`: seed resolution and independent PT/exchange seed derivation
 
 - **Memory strategy (current behavior):**
     - Estimates required VRAM (`estimateVramDenseDA/PT`, `estimateVramSparseDA/PT`).
     - Adds pool alignment overhead for conservative checks.
     - Applies safety margin (`kVramSafetyMargin = 0.9`) before launch.
     - Dense mode picks the register-resident update kernel by problem size (`selectDenseRegK(...)`); larger problems use the generic global-memory kernel. Dense kernels need no dynamic shared memory.
-    - Sparse mode requires `validateSparseSharedMemory(...)`; oversized cases fail early.
+    - Sparse mode keeps spins and ΔE in global memory (`sparseUpdateThreads(...)` picks the block size); it needs no dynamic shared memory and no size limit beyond VRAM.
 
 - **DA execution flow (dense/sparse):**
     1. Host-side memory strategy + VRAM validation.
     2. Single contiguous `DeviceMemoryPool` allocation.
     3. Async upload of model/schedule data.
-    4. Initialize spins (and per-replica selection RNG states in sparse mode).
+    4. Initialize spins.
     5. Compute initial ΔE.
     6. Launch DA update kernel; for standard DA this kernel runs the full `num_sweeps` loop.
     7. Compute final energies and async copy results to host.
@@ -182,9 +183,9 @@ The backend is split into bindings, engine orchestration, and kernel compute lay
     - Updates ΔE differentially after spin flips.
 
 - **`da_update_sparse.cu`:**
-    - Sparse DA update kernel using CSR couplings.
-    - Uses shared-memory-resident spin/ΔE buffers and the same DA acceptance/candidate rules as dense mode.
-    - Requires sparse shared-memory fit validated before launch.
+    - Sparse DA update kernel using CSR couplings (`launchSparseUpdate`).
+    - Keeps spins/ΔE in global memory and uses the dense generic kernel's acceptance draws, block scan and candidate selection (`da_sweep_common.cuh`); a flip updates only the CSR neighbours of the flipped spin.
+    - From the same state, seed and block size it flips the same spins as the dense generic kernel.
 
 - **`pt_exchange.cu`:**
     - Performs PT exchange attempts with Metropolis criterion (`ptExchangePair` in `pt_exchange_pair.cuh`).
