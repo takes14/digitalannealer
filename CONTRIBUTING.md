@@ -49,7 +49,7 @@ Notes:
 
 - Do not use `setup.py` in this repository.
 - The editable install builds the extension through `scikit-build-core`.
-- If you modify files under `src/` (PyBind11/C++/CUDA backend), rebuild the compiled extension before running tests or examples: `uv pip install .`
+- If you modify files under `src/` (PyBind11/C++/CUDA backend), rebuild the compiled extension before running tests or examples: `uv sync --reinstall-package digitalannealer`. uv only rebuilds a local package on its own when `pyproject.toml` changes, and `uv pip install .` would replace the editable install with a regular one.
 - `nvcc` uses the same host compiler as CMake's `CXX`. Prefer `CXX=g++` when the environment defaults to `nvc++` (NVIDIA HPC SDK), unless you specifically want an NVHPC-dependent build. See "Build configuration notes" in `README.md`.
 - Automatically chosen CUDA architectures are re-resolved on every configure, but compilers are fixed per build directory: after changing compilers, configure a fresh build directory. Build directories created before the current CMake setup also keep their old architectures and host compiler; delete them once.
 
