@@ -36,12 +36,28 @@ Read only what the task needs:
 
 ## PR preparation
 
-When ready to make a PR, perform exactly these steps in order:
+Open a PR only when the user asks. Then follow these steps in order:
 
-```bash
-git stash -u
-git reset --hard $(cat /tmp/orig_work.txt) # Reset to the LOCAL branch; do NOT fetch.
-git stash pop
-```
+1. If on `main`, create a topic branch first: `git switch -c <type>/<short-topic>`.
+2. Commit with English Conventional Commit messages that match the existing
+   history (e.g. `perf(sparse): ...`, `fix(build): ...`).
+3. Update the base and replay the branch on it:
 
-Resolve conflicts if necessary.
+    ```bash
+    git fetch origin main
+    git rebase origin/main
+    ```
+
+    On conflicts, resolve them if the intent is clear; otherwise run
+    `git rebase --abort` and report. After rebasing, rerun the focused tests.
+
+4. Confirm the PR diff against the updated base:
+   `git diff origin/main...HEAD --stat`.
+5. Push with `git push -u origin HEAD`. If the branch was already pushed and
+   then rebased, use `--force-with-lease`, never `--force`.
+6. Open the PR with `gh pr create`.
+    - Title: one Conventional Commit line, as it should appear after squash merge.
+    - Body: what changed and why, the focused tests that were run, and any checks
+      blocked by the environment (backend not rebuilt, CUDA tests skipped).
+7. If a step fails, stop and report instead of forcing it; do not use
+   `git reset --hard` or `git push --force`.
