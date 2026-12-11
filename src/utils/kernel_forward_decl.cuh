@@ -38,6 +38,16 @@ __global__ void initRngStates(curandState* states, int num_states, uint64_t seed
  */
 __global__ void initSpinsKernel(int8_t* spins, int n_spins, int n_replicas, uint64_t seed);
 
+/**
+ * @brief Initialize spins of @p num_batches reads, each with its own seed.
+ *
+ * Replica r of read b is filled exactly as initSpinsKernel would fill replica r
+ * of a single-read launch seeded with @p read_seeds[b]; buffers hold reads back
+ * to back ([num_batches × replicas_per_read × n_spins]).
+ */
+void launchInitSpinsBatched(int8_t* spins, int n_spins, int replicas_per_read, int num_batches,
+                            const uint64_t* read_seeds, int threads, cudaStream_t stream);
+
 // =============================================================================
 // Dense mode (defined in da_update_dense.cu)
 // =============================================================================
@@ -68,6 +78,14 @@ inline constexpr int kDenseRegMaxK = std::is_same_v<FloatT, double> ? 8 : 16;
  *                           across launches.
  * @var offsets              Persistent dynamic offset per physical replica
  *                           (nullptr to start from 0 and discard).
+ * @var read_seeds           Per-read seeds [gridDim.y] for launches that batch
+ *                           reads along grid y (nullptr: rng_seed for all).
+ *
+ * A launch covers gridDim.y reads of gridDim.x replicas each.  Read b owns
+ * replica slots [b × gridDim.x, (b + 1) × gridDim.x) of every per-replica
+ * buffer, and replica_map values are read-local physical indices.  Random
+ * streams are keyed by (read seed, read-local physical index), so a read gives
+ * the same result whether it runs alone or in a batch.
  */
 template <typename FloatT>
 struct DenseUpdateParams {
@@ -84,20 +102,83 @@ struct DenseUpdateParams {
     FloatT* energies = nullptr;
     unsigned int sweep_offset = 0;
     FloatT* offsets = nullptr;
+    const uint64_t* read_seeds = nullptr;
+};
+
+/**
+ * @brief Extra arguments of the persistent dense PT kernel.
+ *
+ * One cooperative launch runs every sweep of gridDim.y reads.  Block
+ * (p, b) is physical replica p of read b for the whole launch; an exchange
+ * step every @c exchange_interval sweeps reassigns temperatures through the
+ * read's replica map instead of moving replica state.
+ *
+ * @var betas                   Inverse temperature per temp_idx [gridDim.x].
+ * @var replica_map             temp_idx → read-local physical replica
+ *                              [gridDim.y × gridDim.x]; read at start, written
+ *                              back at the end.
+ * @var exchange_rng            Exchange RNG state per temp_idx
+ *                              [gridDim.y × gridDim.x]; same protocol.
+ * @var energy_exchange         Scratch [2 × gridDim.y × gridDim.x] through
+ *                              which replicas publish energies to exchange
+ *                              steps (alternating halves).
+ * @var exchange_interval       Sweeps between exchange steps (≥ 1).
+ * @var warmup_exchange_steps   Exchange steps 1..warmup are not counted.
+ * @var attempt_counts          Optional [gridDim.x − 1] per-pair counters.
+ * @var accept_counts           Optional [gridDim.x − 1] per-pair counters.
+ */
+template <typename FloatT>
+struct DensePTParams {
+    const FloatT* betas = nullptr;
+    int* replica_map = nullptr;
+    curandState* exchange_rng = nullptr;
+    FloatT* energy_exchange = nullptr;
+    int exchange_interval = 1;
+    int warmup_exchange_steps = 0;
+    int* attempt_counts = nullptr;
+    int* accept_counts = nullptr;
 };
 
 /**
  * @brief Launch the dense DA update for @p n_replicas temperature indices.
  *
- * @param threads  Block size (multiple of 32, at most 1024).
- * @param reg_k    Elements per thread for the register-resident kernel
- *                 (1, 2, 4, 8, or 16 for float, with reg_k × threads ≥ n_spins),
- *                 or 0 for the generic global-memory kernel.
+ * @param threads      Block size (multiple of 32, at most 1024).
+ * @param reg_k        Elements per thread for the register-resident kernel
+ *                     (1, 2, 4, 8, or 16 for float, with reg_k × threads ≥ n_spins),
+ *                     or 0 for the generic global-memory kernel.
+ * @param num_batches  Reads batched along grid y (see DenseUpdateParams).
  * @throws std::invalid_argument if @p threads or @p reg_k violates the above.
  */
 template <typename FloatT>
 void launchDenseUpdate(const DenseUpdateParams<FloatT>& params, int n_replicas, int threads,
-                       int reg_k, cudaStream_t stream);
+                       int reg_k, cudaStream_t stream, int num_batches = 1);
+
+/**
+ * @brief Reads per cooperative launch of the persistent dense PT kernel.
+ *
+ * @return How many reads of @p n_replicas blocks can be co-resident on the
+ *         current device, or 0 when the persistent kernel cannot run
+ *         (reg_k == 0, no cooperative launch support, too many replicas).
+ */
+template <typename FloatT>
+int densePTPersistentMaxBatches(int n_replicas, int threads, int reg_k);
+
+/**
+ * @brief Run every sweep and exchange step of @p num_batches reads in one
+ *        cooperative launch (register-resident kernel only).
+ *
+ * @p params.num_sweeps is the total sweep count; betas, per_replica_schedule
+ * and replica_map of @p params are ignored in favour of @p pt.  The final
+ * replica state, energies, offsets, replica map and exchange RNG states match
+ * what launchDenseUpdate + launchPtExchangeRound rounds would leave.
+ *
+ * @return false, with nothing enqueued, if the device cannot co-schedule the
+ *         grid; the caller then falls back to per-round launches.
+ */
+template <typename FloatT>
+bool launchDensePTPersistent(const DenseUpdateParams<FloatT>& params,
+                             const DensePTParams<FloatT>& pt, int n_replicas, int num_batches,
+                             int threads, int reg_k, cudaStream_t stream);
 
 /**
  * @brief Compute initial ΔE for all spins of @p n_replicas replicas (dense mode).
@@ -166,19 +247,32 @@ __host__ size_t getSparseSharedMemSize(int n_spins);
 // =============================================================================
 
 /**
- * @brief Attempt replica exchanges between adjacent temperature pairs
+ * @brief One exchange step (even pairs, then odd pairs) for each of
+ *        @p num_batches reads, in a single launch.
+ *
+ * Buffers hold reads back to back with @p num_replicas entries each; the
+ * RNG state of temperature slot k decides the pair (k, k + 1).
  *
  * @param attempt_counts Optional [num_replicas-1] per-pair attempt counter (nullptr to skip)
  * @param accept_counts  Optional [num_replicas-1] per-pair accept counter (nullptr to skip)
  */
 template <typename FloatT>
-__global__ void ptExchangeKernel(int* replica_map, const FloatT* energies, const FloatT* betas,
-                                 curandState* rng_state, int num_replicas, int exchange_parity,
-                                 int* attempt_counts = nullptr, int* accept_counts = nullptr);
+void launchPtExchangeRound(int* replica_map, const FloatT* energies, const FloatT* betas,
+                           curandState* rng_states, int num_replicas, int num_batches,
+                           cudaStream_t stream, int* attempt_counts = nullptr,
+                           int* accept_counts = nullptr);
 
 /**
- * @brief Initialize replica map to identity mapping
+ * @brief Set the replica map of each of @p num_batches reads to the identity.
  */
-__global__ void initReplicaMapKernel(int* replica_map, int num_replicas);
+void launchInitReplicaMap(int* replica_map, int num_replicas, int num_batches, cudaStream_t stream);
+
+/**
+ * @brief Seed state t of read b with curand_init(seeds[b], t, 0).
+ *
+ * @param seeds  Device array [num_batches] of per-read exchange seeds.
+ */
+void launchInitExchangeRngStates(curandState* states, int num_replicas, int num_batches,
+                                 const uint64_t* seeds, cudaStream_t stream);
 
 }  // namespace digitalannealer

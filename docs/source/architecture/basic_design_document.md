@@ -42,7 +42,8 @@ digital_annealer/
 │   ├── kernels/
 │   │   ├── da_update_dense.cu
 │   │   ├── da_update_sparse.cu
-│   │   └── pt_exchange.cu
+│   │   ├── pt_exchange.cu
+│   │   └── pt_exchange_pair.cuh  # exchange decision shared by every PT path
 │   └── utils/
 │       ├── cuda_stream.cuh
 │       ├── device_pool.cuh
@@ -164,16 +165,17 @@ The backend is split into bindings, engine orchestration, and kernel compute lay
     2. Initialize replica map to identity and per-read RNG streams.
     3. Run sweeps in `exchange_interval` chunks:
         - Launch DA update kernel on all replicas for `sweeps_this_round` (the per-round schedule is re-uploaded whenever the round length changes, including at the start of each read)
-        - Launch even/odd parity exchange kernels (`ptExchangeKernel`)
+        - Launch one exchange kernel that runs the even-parity pairs, then the odd-parity pairs (`launchPtExchangeRound`)
     4. Exchanges swap indices in `replica_map` (zero-copy replica swap).
     5. At read end (GPU path), recompute replica energies from the final spins and copy the lowest-energy replica sample to output. In CPU fallback PT, the returned state is the final coldest replica.
+    - **Dense PT** batches reads along grid y (each read keeps its own seeds, so results do not depend on the batch). For register-resident sizes it replaces step 3 with a single cooperative launch per batch (`launchDensePTPersistent`): each block stays one physical replica with its state in registers, and exchange steps reassign temperatures through the same replica map after one grid-wide barrier. Large ladders, the generic kernel, and long rounds at K = 16 use the per-round launches.
 
 #### 2.2.3 Kernel Layer (`src/kernels/`)
 
 - **Purpose:** Raw CUDA computation.
 - **`da_update_dense.cu`:**
     - Dense DA update with two kernels:
-        - Register-resident kernel (per-spin state in registers; N ≤ 16384 for float, 8192 for double)
+        - Register-resident kernel (per-spin state in registers; N ≤ 16384 for float, 8192 for double), with a persistent PT variant that runs every sweep and exchange step of a dense PT batch in one cooperative launch
         - Generic global-memory kernel for larger instances
     - Uses stateless Philox RNG for per-spin acceptance thresholds and for uniform candidate selection among accepted spins (no RNG state).
     - Maintains dynamic offset behavior (increase on rejection, reset on accepted flip).
@@ -185,8 +187,8 @@ The backend is split into bindings, engine orchestration, and kernel compute lay
     - Requires sparse shared-memory fit validated before launch.
 
 - **`pt_exchange.cu`:**
-    - Performs PT exchange attempts with Metropolis criterion.
-    - Uses even/odd parity launches for adjacent pair coverage.
+    - Performs PT exchange attempts with Metropolis criterion (`ptExchangePair` in `pt_exchange_pair.cuh`).
+    - One launch per exchange step covers all batched reads: even pairs, a barrier, then odd pairs.
     - Swaps indices in `replica_map` (zero-copy exchange; spin buffers are not moved).
 
 ## 3. Development & Maintenance Workflow
