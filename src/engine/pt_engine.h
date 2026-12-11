@@ -12,6 +12,27 @@
 namespace digitalannealer {
 
 /**
+ * @brief How the dense PT engine executes the sweeps and exchange steps of a batch.
+ *
+ * - Auto: the persistent cooperative kernel when the problem uses the
+ *   register-resident kernel and the batch can be co-resident; per-round
+ *   launches otherwise.
+ * - MultiLaunch: always one update launch and one exchange launch per round.
+ * - Persistent: require the persistent kernel (throws std::runtime_error if
+ *   it cannot run).
+ *
+ * Every mode returns the same samples, energies and statistics.
+ */
+enum class PtLaunchMode { Auto, MultiLaunch, Persistent };
+
+/// Execution options of the dense PT engine (testing and tuning only).
+struct PtRunOptions {
+    PtLaunchMode mode = PtLaunchMode::Auto;
+    /// Upper bound on reads per batch (0 = limited only by VRAM and residency).
+    int max_batch_reads = 0;
+};
+
+/**
  * @brief Run Parallel Tempering DA sampling on GPU
  *
  * @tparam FloatT float or double
@@ -84,6 +105,24 @@ template <typename FloatT>
 void pt_exchange_stats_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_spins,
                            int num_replicas, int num_sweeps, int num_reads, int exchange_interval,
                            FloatT offset_delta, int64_t seed, FloatT* out_acceptance);
+
+namespace detail {
+
+/// pt_sample_gpu with explicit execution options.
+template <typename FloatT>
+void pt_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_spins,
+                   int num_replicas, int num_sweeps, int num_reads, int exchange_interval,
+                   FloatT offset_delta, int64_t seed, int8_t* out_samples, FloatT* out_energies,
+                   const PtRunOptions& options);
+
+/// pt_exchange_stats_gpu with explicit execution options.
+template <typename FloatT>
+void pt_exchange_stats_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_spins,
+                           int num_replicas, int num_sweeps, int num_reads, int exchange_interval,
+                           FloatT offset_delta, int64_t seed, FloatT* out_acceptance,
+                           const PtRunOptions& options);
+
+}  // namespace detail
 
 /**
  * @brief Run short PT rounds on GPU (sparse CSR) and return per-pair exchange acceptance rates.

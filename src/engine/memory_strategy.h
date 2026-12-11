@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -45,9 +46,9 @@ constexpr double kVramSafetyMargin = 0.9;
 /// Keep these synchronized with engine allocation sites.
 constexpr size_t kDenseDAAllocCount = 7;
 constexpr size_t kSparseDAAllocCount = 10;
-constexpr size_t kDensePTAllocCount = 11;
+constexpr size_t kDensePTAllocCount = 13;
 constexpr size_t kSparsePTAllocCount = 14;
-constexpr size_t kDensePTStatsAllocCount = 13;
+constexpr size_t kDensePTStatsAllocCount = 15;
 constexpr size_t kSparsePTStatsAllocCount = 16;
 
 /**
@@ -101,6 +102,26 @@ inline void validateAvailableVram(size_t required_bytes, const char* mode_label)
 }
 
 /**
+ * @brief How many per-batch blocks of @p per_batch_bytes fit next to
+ *        @p fixed_bytes within the safety-capped free VRAM.
+ *
+ * @return The count (0 if not even one fits; INT_MAX-capped).
+ */
+inline int maxBatchesForAvailableVram(size_t fixed_bytes, size_t per_batch_bytes) {
+    size_t free_mem = 0;
+    size_t total_mem = 0;
+    getCudaMemInfoChecked(&free_mem, &total_mem);
+    (void)total_mem;
+    const size_t budget = static_cast<size_t>(free_mem * kVramSafetyMargin);
+    if (budget <= fixed_bytes)
+        return 0;
+    if (per_batch_bytes == 0)
+        return std::numeric_limits<int>::max();
+    const size_t count = (budget - fixed_bytes) / per_batch_bytes;
+    return static_cast<int>(std::min<size_t>(count, std::numeric_limits<int>::max()));
+}
+
+/**
  * @brief Memory configuration selected based on execution mode and problem size.
  *
  * This struct is populated by selectMemoryStrategy() and consumed by the
@@ -138,24 +159,32 @@ inline size_t estimateVramDenseDA(int n_spins, int num_reads, int num_sweeps) {
 
 /**
  * @brief Compute the total VRAM required for dense PT mode (Philox RNG).
+ *
+ * Model buffers are shared; replica state is held for @p num_batches reads
+ * processed together (0 gives the shared part alone).
  */
 template <typename FloatT>
-inline size_t estimateVramDensePT(int n_spins, int num_replicas, int exchange_interval) {
+inline size_t estimateVramDensePT(int n_spins, int num_replicas, int exchange_interval,
+                                  int num_batches = 1) {
     const size_t N = static_cast<size_t>(n_spins);
-    const size_t M = static_cast<size_t>(num_replicas);
+    const size_t R = static_cast<size_t>(num_replicas);
     const size_t EI = static_cast<size_t>(exchange_interval);
+    const size_t B = static_cast<size_t>(num_batches);
+    const size_t M = B * R;  // replica slots
 
     size_t total = 0;
-    total += N * sizeof(FloatT);       // d_h
-    total += N * N * sizeof(FloatT);   // d_J
-    total += M * sizeof(FloatT);       // d_betas
-    total += M * N * sizeof(int8_t);   // d_spins
-    total += M * N * sizeof(FloatT);   // d_delta_e
-    total += M * sizeof(FloatT);       // d_energies
-    total += M * sizeof(int);          // d_replica_map
-    total += M * sizeof(curandState);  // d_exchange_rng
-    total += M * EI * sizeof(FloatT);  // d_pt_schedule
-    total += M * sizeof(FloatT);       // d_offsets (persistent dynamic offset)
+    total += N * sizeof(FloatT);        // d_h
+    total += N * N * sizeof(FloatT);    // d_J
+    total += R * sizeof(FloatT);        // d_betas
+    total += R * EI * sizeof(FloatT);   // d_pt_schedule (per-round launches)
+    total += M * N * sizeof(int8_t);    // d_spins
+    total += M * N * sizeof(FloatT);    // d_delta_e
+    total += M * sizeof(FloatT);        // d_energies
+    total += M * sizeof(FloatT);        // d_offsets (persistent dynamic offset)
+    total += 2 * M * sizeof(FloatT);    // d_energy_exchange (persistent kernel)
+    total += M * sizeof(int);           // d_replica_map
+    total += M * sizeof(curandState);   // d_exchange_rng
+    total += 2 * B * sizeof(uint64_t);  // d_read_seeds, d_exchange_seeds
     return total;
 }
 
@@ -285,6 +314,48 @@ inline DenseKernelLaunchConfig makeDenseKernelLaunchConfig(const cudaDeviceProp&
     return cfg;
 }
 
+/// Most reads one dense PT launch can batch (the gridDim.y limit).
+constexpr int kDensePTMaxBatchReads = 65535;
+
+/// Replica slots per SM that a per-round dense PT batch may hold.  Per-round
+/// launches gain nothing once every SM has blocks queued, so this keeps the
+/// pool at a few blocks' state per SM instead of growing with num_reads up to
+/// the VRAM limit.
+constexpr int kDensePTRoundSlotsPerSM = 8;
+
+/// Reads per batch on the per-round path for @p num_replicas replicas.
+inline int maxRoundBatchReads(int num_replicas, int sm_count) {
+    const long long slots = static_cast<long long>(kDensePTRoundSlotsPerSM) * std::max(sm_count, 1);
+    return static_cast<int>(
+        std::clamp<long long>(slots / std::max(num_replicas, 1), 1, kDensePTMaxBatchReads));
+}
+
+/// Elements per thread at which the persistent PT kernel spills registers.
+constexpr int kDensePTPersistentSpillK = 16;
+
+/// Longest exchange interval at which Auto still runs the persistent PT kernel
+/// with K = kDensePTPersistentSpillK.  Under the 64-register cap that variant
+/// spills and its sweep costs ~7% more than the per-round kernel's; measured on
+/// an A800 (N = 12000 and 16000, float), saving the per-round launches stops
+/// paying for that at about 10 sweeps per round.
+constexpr int kDensePTPersistentMaxIntervalAtSpillK = 10;
+
+/**
+ * @brief Whether Auto mode should prefer the persistent dense PT kernel.
+ *
+ * Measured on an A800 at exchange intervals 1 to 100, every register-resident
+ * K wins or ties except float K = 16, which wins only while rounds are short.
+ * That includes double's largest K (8; N = 6000 and 8000), which ties with the
+ * per-round kernel at long rounds.  Residency is checked separately
+ * (densePTPersistentMaxBatches).
+ */
+inline bool preferPersistentDensePT(int reg_k, int exchange_interval) {
+    if (reg_k <= 0)
+        return false;
+    return reg_k < kDensePTPersistentSpillK ||
+           exchange_interval <= kDensePTPersistentMaxIntervalAtSpillK;
+}
+
 /**
  * @brief Validate sparse SMR shared-memory usage and return launch bytes.
  *
@@ -322,25 +393,6 @@ template <typename FloatT>
 inline MemoryConfig selectDenseDAStrategy(int n_spins, int num_reads, int num_sweeps) {
     MemoryConfig cfg;
     cfg.total_pool_bytes = estimateVramDenseDA<FloatT>(n_spins, num_reads, num_sweeps);
-    return cfg;
-}
-
-/**
- * @brief Select the memory strategy for dense PT mode.
- *
- * Estimates total VRAM consumption for a dense Parallel Tempering run.
- *
- * @tparam FloatT       float or double
- * @param n_spins       Number of spin variables.
- * @param num_replicas  Number of temperature replicas.
- * @param exchange_interval Sweeps between replica exchange attempts.
- *                       Affects d_pt_schedule allocation size.
- * @return Populated MemoryConfig for the PT engine.
- */
-template <typename FloatT>
-inline MemoryConfig selectDensePTStrategy(int n_spins, int num_replicas, int exchange_interval) {
-    MemoryConfig cfg;
-    cfg.total_pool_bytes = estimateVramDensePT<FloatT>(n_spins, num_replicas, exchange_interval);
     return cfg;
 }
 

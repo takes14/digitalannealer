@@ -17,12 +17,9 @@
 #include "engine/pt_engine.h"
 #include "engine/seed_constants.h"
 #include "utils/cuda_helpers.cuh"
+#include "utils/device_props_cache.cuh"
 
 namespace digitalannealer {
-template <typename FloatT>
-__global__ void ptExchangeKernel(int* replica_map, const FloatT* energies, const FloatT* betas,
-                                 curandState* rng_state, int num_replicas, int exchange_parity,
-                                 int* attempt_counts = nullptr, int* accept_counts = nullptr);
 __global__ void initRngStates(curandState* states, int num_states, uint64_t seed);
 __global__ void initSpinsKernel(int8_t* spins, int n_spins, int n_replicas, uint64_t seed);
 }  // namespace digitalannealer
@@ -950,10 +947,8 @@ TEST(PTEngineTest, ExchangeRngUsesTemperatureIndex) {
     ASSERT_EQ(cudaSuccess, cudaMemcpy(d_expected, d_states, num_replicas * sizeof(curandState),
                                       cudaMemcpyDeviceToDevice));
 
-    digitalannealer::ptExchangeKernel<float>
-        <<<1, num_replicas / 2>>>(d_replica_map, d_energies, d_betas, d_states, num_replicas, 0);
-    digitalannealer::ptExchangeKernel<float><<<1, (num_replicas - 1) / 2>>>(
-        d_replica_map, d_energies, d_betas, d_states, num_replicas, 1);
+    digitalannealer::launchPtExchangeRound<float>(d_replica_map, d_energies, d_betas, d_states,
+                                                  num_replicas, /*num_batches=*/1, nullptr);
     ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
     consumeUniformIdx<<<1, 1>>>(d_expected, 0, 1);
@@ -1278,6 +1273,205 @@ TEST(PTEngineTest, DifferentSeedProducesDifferentResult) {
 }
 
 // =============================================================================
+// Dense PT launch modes and read batching
+// =============================================================================
+
+// Random symmetric dense Ising problem with a cheap generator (N up to ~10^4).
+template <typename FloatT>
+struct DensePTProblem {
+    int n;
+    std::vector<FloatT> h, J, betas;
+
+    DensePTProblem(int n_spins, int num_replicas, uint32_t seed)
+        : n(n_spins),
+          h(n_spins),
+          J(static_cast<size_t>(n_spins) * n_spins, FloatT(0)),
+          betas(num_replicas) {
+        uint32_t state = seed;
+        auto next = [&state]() {  // uniform in [-1, 1)
+            state = state * 1664525u + 1013904223u;
+            return static_cast<FloatT>(static_cast<int32_t>(state)) / FloatT(2147483648.0);
+        };
+        for (int i = 0; i < n; ++i) {
+            h[i] = next();
+            for (int j = i + 1; j < n; ++j) {
+                J[static_cast<size_t>(i) * n + j] = J[static_cast<size_t>(j) * n + i] = next();
+            }
+        }
+        for (int r = 0; r < num_replicas; ++r)
+            betas[r] = static_cast<FloatT>(0.05 + 2.5 * r / (num_replicas - 1));
+    }
+
+    int replicas() const { return static_cast<int>(betas.size()); }
+
+    std::pair<std::vector<int8_t>, std::vector<FloatT>> sample(
+        int num_sweeps, int num_reads, int exchange_interval, int64_t seed,
+        digitalannealer::PtRunOptions options = {}) const {
+        std::vector<int8_t> samples(static_cast<size_t>(num_reads) * n);
+        std::vector<FloatT> energies(num_reads);
+        digitalannealer::detail::pt_sample_gpu<FloatT>(
+            h.data(), J.data(), betas.data(), n, replicas(), num_sweeps, num_reads,
+            exchange_interval, FloatT(0.05), seed, samples.data(), energies.data(), options);
+        return {samples, energies};
+    }
+
+    std::vector<FloatT> stats(int num_sweeps, int num_reads, int exchange_interval, int64_t seed,
+                              digitalannealer::PtRunOptions options = {}) const {
+        std::vector<FloatT> acceptance(replicas() - 1);
+        digitalannealer::detail::pt_exchange_stats_gpu<FloatT>(
+            h.data(), J.data(), betas.data(), n, replicas(), num_sweeps, num_reads,
+            exchange_interval, FloatT(0.05), seed, acceptance.data(), options);
+        return acceptance;
+    }
+};
+
+digitalannealer::PtRunOptions withMode(digitalannealer::PtLaunchMode mode, int max_batch = 0) {
+    digitalannealer::PtRunOptions options;
+    options.mode = mode;
+    options.max_batch_reads = max_batch;
+    return options;
+}
+
+// The persistent kernel moves temperatures between resident replicas while the
+// per-round path moves replicas between temperature blocks: the same chain, so
+// samples and energies must match bit for bit for every register-resident K,
+// with exchange intervals of 1, a non-divisor of num_sweeps, and num_sweeps.
+template <typename FloatT>
+void expectPersistentMatchesMultiLaunch(int n, int expected_k) {
+    using digitalannealer::PtLaunchMode;
+    const cudaDeviceProp& prop = digitalannealer::getCachedDeviceProperties();
+    ASSERT_EQ(digitalannealer::makeDenseKernelLaunchConfig<FloatT>(prop, n).reg_k, expected_k)
+        << "N=" << n << " no longer selects K=" << expected_k;
+
+    const DensePTProblem<FloatT> problem(n, /*num_replicas=*/5, /*seed=*/n);
+    constexpr int kSweeps = 37;
+    constexpr int kReads = 3;
+    for (int ei : {1, 4, kSweeps}) {
+        const auto multi =
+            problem.sample(kSweeps, kReads, ei, 2024, withMode(PtLaunchMode::MultiLaunch));
+        const auto persistent =
+            problem.sample(kSweeps, kReads, ei, 2024, withMode(PtLaunchMode::Persistent));
+        EXPECT_EQ(multi.first, persistent.first)
+            << "N=" << n << " K=" << expected_k << " EI=" << ei;
+        EXPECT_EQ(multi.second, persistent.second)
+            << "N=" << n << " K=" << expected_k << " EI=" << ei;
+    }
+}
+
+TEST(PTEngineTest, PersistentMatchesMultiLaunch) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device not available";
+    }
+    expectPersistentMatchesMultiLaunch<float>(200, 1);
+    expectPersistentMatchesMultiLaunch<float>(400, 2);
+    expectPersistentMatchesMultiLaunch<float>(900, 4);
+    expectPersistentMatchesMultiLaunch<float>(5000, 8);
+    expectPersistentMatchesMultiLaunch<float>(9000, 16);
+}
+
+TEST(PTEngineDoubleTest, PersistentMatchesMultiLaunch) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device not available";
+    }
+    expectPersistentMatchesMultiLaunch<double>(200, 1);
+    expectPersistentMatchesMultiLaunch<double>(400, 2);
+    expectPersistentMatchesMultiLaunch<double>(3000, 4);
+    expectPersistentMatchesMultiLaunch<double>(6000, 8);
+}
+
+// Reads keep their own seeds (seed + read), so read r of a batched run equals a
+// single-read run with seed + r whatever the batch size or launch mode.
+TEST(PTEngineTest, BatchedReadsMatchSingleReads) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device not available";
+    }
+    using digitalannealer::PtLaunchMode;
+    const DensePTProblem<float> problem(300, /*num_replicas=*/4, /*seed=*/7);
+    constexpr int kReads = 5;
+    constexpr int kSweeps = 50;
+    constexpr int kInterval = 6;
+    constexpr int64_t kSeed = 100;
+
+    for (const auto& options :
+         {withMode(PtLaunchMode::Auto), withMode(PtLaunchMode::Auto, /*max_batch=*/2),
+          withMode(PtLaunchMode::MultiLaunch), withMode(PtLaunchMode::MultiLaunch, 2)}) {
+        const auto batched = problem.sample(kSweeps, kReads, kInterval, kSeed, options);
+        for (int read = 0; read < kReads; ++read) {
+            const auto single = problem.sample(kSweeps, 1, kInterval, kSeed + read, options);
+            const std::vector<int8_t> read_spins(batched.first.begin() + read * problem.n,
+                                                 batched.first.begin() + (read + 1) * problem.n);
+            EXPECT_EQ(read_spins, single.first)
+                << "read " << read << ", max batch " << options.max_batch_reads;
+            EXPECT_EQ(batched.second[read], single.second[0]) << "read " << read;
+        }
+    }
+}
+
+TEST(PTEngineTest, ExchangeStatsMatchAcrossLaunchModes) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device not available";
+    }
+    using digitalannealer::PtLaunchMode;
+    const DensePTProblem<float> problem(256, /*num_replicas=*/6, /*seed=*/11);
+    const auto multi = problem.stats(300, 4, 7, 31, withMode(PtLaunchMode::MultiLaunch));
+    const auto persistent = problem.stats(300, 4, 7, 31, withMode(PtLaunchMode::Persistent));
+    const auto one_read_batches = problem.stats(300, 4, 7, 31, withMode(PtLaunchMode::Auto, 1));
+    EXPECT_EQ(multi, persistent);
+    EXPECT_EQ(multi, one_read_batches);
+    EXPECT_TRUE(std::any_of(multi.begin(), multi.end(), [](float a) { return a > 0.0f; }))
+        << "no exchange was accepted; the comparison would be vacuous";
+}
+
+TEST(PTEngineTest, ZeroSweepsRunInEveryLaunchMode) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device not available";
+    }
+    using digitalannealer::PtLaunchMode;
+    const DensePTProblem<float> problem(64, /*num_replicas=*/4, /*seed=*/9);
+    const auto multi = problem.sample(0, 2, 3, 17, withMode(PtLaunchMode::MultiLaunch));
+    const auto persistent = problem.sample(0, 2, 3, 17, withMode(PtLaunchMode::Persistent));
+    EXPECT_EQ(multi.first, persistent.first);
+    EXPECT_EQ(multi.second, persistent.second);
+}
+
+// More reads than one launch can batch along grid y (65535): each read must
+// still match its single-read run.
+TEST(PTEngineTest, ReadsBeyondGridLimitMatchSingleReads) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device not available";
+    }
+    using digitalannealer::PtLaunchMode;
+    const DensePTProblem<float> problem(8, /*num_replicas=*/2, /*seed=*/21);
+    constexpr int kReads = 70000;
+    for (PtLaunchMode mode : {PtLaunchMode::Auto, PtLaunchMode::MultiLaunch}) {
+        const auto batched = problem.sample(4, kReads, 2, 0, withMode(mode));
+        for (int read : {0, 65535, kReads - 1}) {
+            const auto single = problem.sample(4, 1, 2, read, withMode(mode));
+            const std::vector<int8_t> read_spins(batched.first.begin() + read * problem.n,
+                                                 batched.first.begin() + (read + 1) * problem.n);
+            EXPECT_EQ(read_spins, single.first) << "read " << read;
+            EXPECT_EQ(batched.second[read], single.second[0]) << "read " << read;
+        }
+    }
+}
+
+TEST(PTEngineTest, LaddersBeyondPersistentLimitsUsePerRoundLaunches) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device not available";
+    }
+    // 1000 replicas need more shared memory for their exchange RNG states than
+    // the persistent kernel takes, so forcing it fails and Auto falls back.
+    const DensePTProblem<float> problem(16, /*num_replicas=*/1000, /*seed=*/3);
+    EXPECT_THROW(problem.sample(4, 1, 2, 0, withMode(digitalannealer::PtLaunchMode::Persistent)),
+                 std::runtime_error);
+    const auto automatic = problem.sample(4, 1, 2, 0);
+    const auto multi =
+        problem.sample(4, 1, 2, 0, withMode(digitalannealer::PtLaunchMode::MultiLaunch));
+    EXPECT_EQ(automatic.first, multi.first);
+    EXPECT_EQ(automatic.second, multi.second);
+}
+
+// =============================================================================
 // PT invariant — replica_map is always a valid permutation of 0..R-1
 // =============================================================================
 
@@ -1315,10 +1509,9 @@ TEST(PTEngineTest, ReplicaMapIsPermutationAfterExchange_EvenReplicas) {
 
     // Multiple exchange rounds
     for (int round = 0; round < 10; ++round) {
-        digitalannealer::ptExchangeKernel<float><<<1, num_replicas / 2>>>(
-            d_replica_map, d_energies, d_betas, d_states, num_replicas, 0);
-        digitalannealer::ptExchangeKernel<float><<<1, (num_replicas - 1) / 2>>>(
-            d_replica_map, d_energies, d_betas, d_states, num_replicas, 1);
+        digitalannealer::launchPtExchangeRound<float>(d_replica_map, d_energies, d_betas, d_states,
+                                                      num_replicas,
+                                                      /*num_batches=*/1, nullptr);
         ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
         int map[num_replicas];
@@ -1371,10 +1564,9 @@ TEST(PTEngineTest, ReplicaMapIsPermutationAfterExchange_OddReplicas) {
     ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
     for (int round = 0; round < 10; ++round) {
-        digitalannealer::ptExchangeKernel<float><<<1, num_replicas / 2>>>(
-            d_replica_map, d_energies, d_betas, d_states, num_replicas, 0);
-        digitalannealer::ptExchangeKernel<float><<<1, (num_replicas - 1) / 2>>>(
-            d_replica_map, d_energies, d_betas, d_states, num_replicas, 1);
+        digitalannealer::launchPtExchangeRound<float>(d_replica_map, d_energies, d_betas, d_states,
+                                                      num_replicas,
+                                                      /*num_batches=*/1, nullptr);
         ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
         int map[num_replicas];
@@ -1528,6 +1720,35 @@ TEST(MemoryStrategyTest, DensePTVramMonotonicInExchangeInterval) {
     const size_t v1 = digitalannealer::estimateVramDensePT<float>(100, 4, 5);
     const size_t v2 = digitalannealer::estimateVramDensePT<float>(100, 4, 10);
     EXPECT_LE(v1, v2);
+}
+
+TEST(MemoryStrategyTest, DensePTVramSharesModelAcrossBatches) {
+    const size_t fixed = digitalannealer::estimateVramDensePT<float>(100, 4, 5, 0);
+    const size_t one = digitalannealer::estimateVramDensePT<float>(100, 4, 5, 1);
+    const size_t three = digitalannealer::estimateVramDensePT<float>(100, 4, 5, 3);
+    EXPECT_GE(fixed, 100u * 100u * sizeof(float));  // J is shared
+    EXPECT_EQ(three - fixed, 3 * (one - fixed));    // replica state scales with reads
+}
+
+TEST(MemoryStrategyTest, RoundBatchReadsFillSMsWithinGridLimit) {
+    using digitalannealer::kDensePTMaxBatchReads;
+    using digitalannealer::kDensePTRoundSlotsPerSM;
+    using digitalannealer::maxRoundBatchReads;
+    EXPECT_EQ(maxRoundBatchReads(10, 108), kDensePTRoundSlotsPerSM * 108 / 10);
+    EXPECT_EQ(maxRoundBatchReads(100000, 108), 1);  // a ladder larger than the GPU
+    EXPECT_LE(maxRoundBatchReads(1, 1 << 20), kDensePTMaxBatchReads);
+}
+
+TEST(MemoryStrategyTest, PersistentPTPreferredExceptLongRoundsAtSpillK) {
+    using digitalannealer::kDensePTPersistentMaxIntervalAtSpillK;
+    using digitalannealer::kDensePTPersistentSpillK;
+    using digitalannealer::preferPersistentDensePT;
+    EXPECT_FALSE(preferPersistentDensePT(0, 1));  // generic kernel
+    EXPECT_TRUE(preferPersistentDensePT(kDensePTPersistentSpillK / 2, 1000));
+    EXPECT_TRUE(
+        preferPersistentDensePT(kDensePTPersistentSpillK, kDensePTPersistentMaxIntervalAtSpillK));
+    EXPECT_FALSE(preferPersistentDensePT(kDensePTPersistentSpillK,
+                                         kDensePTPersistentMaxIntervalAtSpillK + 1));
 }
 
 TEST(MemoryStrategyTest, SparsePTVramMonotonicInNnz) {

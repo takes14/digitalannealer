@@ -29,6 +29,7 @@
  * separate tag, so the two streams never overlap and no RNG state is stored.
  */
 
+#include <cooperative_groups.h>
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
 #include <algorithm>
@@ -41,6 +42,7 @@
 #include "../utils/cuda_check.cuh"
 #include "../utils/kernel_forward_decl.cuh"
 #include "../utils/rng.cuh"
+#include "pt_exchange_pair.cuh"
 
 namespace digitalannealer {
 
@@ -53,6 +55,15 @@ constexpr int kInitialDeltaEThreads = 256;
 
 /// Target block count used to size the replica dimension of the initial ΔE grid.
 constexpr int kInitialDeltaETargetBlocks = 4096;
+
+/// Dynamic shared-memory budget of the persistent PT kernel (exchange RNG
+/// states and replica map of one read); larger ladders use per-round launches.
+constexpr size_t kDensePTMaxDynamicShared = 32 * 1024;
+
+/// Dynamic shared memory of the persistent PT kernel for @p n_replicas slots.
+inline size_t densePTDynamicShared(int n_replicas) {
+    return static_cast<size_t>(n_replicas) * (sizeof(curandState) + sizeof(int));
+}
 
 /// Sum @p value across a full warp; every lane receives the total.
 template <typename FloatT>
@@ -222,6 +233,19 @@ __global__ void initRngStates(curandState* states, int n_states, uint64_t seed) 
     }
 }
 
+namespace {
+
+/// Fill replica @p replica's spins from the initialization Philox domain.
+__device__ __forceinline__ void fillInitialSpins(int8_t* __restrict__ my_spins, int n_spins,
+                                                 int replica, uint64_t seed) {
+    for (int i = threadIdx.x; i < n_spins; i += blockDim.x) {
+        float r = philox_uniform<float>(seed, replica, i, 0, PhiloxDomain::Initialization);
+        my_spins[i] = (r < 0.5f) ? static_cast<int8_t>(-1) : static_cast<int8_t>(1);
+    }
+}
+
+}  // namespace
+
 /**
  * @brief Initialize spins randomly to +1 or -1 using Philox RNG.
  *
@@ -233,13 +257,20 @@ __global__ void initSpinsKernel(int8_t* __restrict__ spins, int n_spins, int n_r
     int replica = blockIdx.x;
     if (replica >= n_replicas)
         return;
+    fillInitialSpins(spins + static_cast<size_t>(replica) * n_spins, n_spins, replica, seed);
+}
 
-    int8_t* my_spins = spins + static_cast<size_t>(replica) * n_spins;
-
-    for (int i = threadIdx.x; i < n_spins; i += blockDim.x) {
-        float r = philox_uniform<float>(seed, replica, i, 0, PhiloxDomain::Initialization);
-        my_spins[i] = (r < 0.5f) ? static_cast<int8_t>(-1) : static_cast<int8_t>(1);
-    }
+/**
+ * @brief initSpinsKernel for reads batched along grid y, each with its own seed.
+ *
+ * Grid: (replicas_per_read, num_batches)
+ */
+__global__ void initSpinsBatchedKernel(int8_t* __restrict__ spins, int n_spins,
+                                       int replicas_per_read,
+                                       const uint64_t* __restrict__ read_seeds) {
+    const int replica = blockIdx.x;
+    const size_t slot = static_cast<size_t>(blockIdx.y) * replicas_per_read + replica;
+    fillInitialSpins(spins + slot * n_spins, n_spins, replica, read_seeds[blockIdx.y]);
 }
 
 /**
@@ -338,6 +369,51 @@ __launch_bounds__(1024) __global__
 // ============================================================================
 
 /**
+ * @brief Exchange step of the persistent PT kernel; returns the block's new β.
+ *
+ * Runs exchange step @p step (1-based).  Thread 0 publishes this replica's
+ * energy, the grid synchronises, and warp 0 replays the read's exchange step
+ * on the block's shared copies of the replica map and exchange RNG states
+ * (laid out at the start of dynamic shared memory), then looks up this
+ * replica's temperature slot.  Publishing alternates between the two halves of
+ * pt.energy_exchange by step parity: a block may publish step s + 1 while a
+ * slower one still reads step s.
+ */
+template <typename FloatT>
+__device__ __forceinline__ FloatT persistentExchangeStep(const DensePTParams<FloatT>& pt, int step,
+                                                         FloatT energy, int* s_temp_idx) {
+    extern __shared__ __align__(16) unsigned char pt_shared[];
+    const int tid = threadIdx.x;
+    const int n_slots = static_cast<int>(gridDim.x);
+    const int physical = static_cast<int>(blockIdx.x);
+    const size_t read_base = static_cast<size_t>(blockIdx.y) * n_slots;
+    curandState* s_exchange_rng = reinterpret_cast<curandState*>(pt_shared);
+    int* s_replica_map = reinterpret_cast<int*>(s_exchange_rng + n_slots);
+    FloatT* published = pt.energy_exchange +
+                        static_cast<size_t>(step & 1) * static_cast<size_t>(n_slots) * gridDim.y;
+    if (tid == 0)
+        published[read_base + physical] = energy;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 600
+    cooperative_groups::this_grid().sync();
+#else
+    __trap();  // grid sync needs sm_60; densePTPersistentMaxBatches never selects this code
+#endif
+    if (tid < 32) {
+        // One copy per read counts the step, as the per-round kernel does.
+        const bool counted = (blockIdx.x == 0) && (step > pt.warmup_exchange_steps);
+        ptExchangeStep(s_replica_map, published + read_base, pt.betas, s_exchange_rng, n_slots, tid,
+                       32, counted ? pt.attempt_counts : nullptr,
+                       counted ? pt.accept_counts : nullptr, PtExchangeWarpSync{});
+        for (int t = tid; t < n_slots; t += 32) {
+            if (s_replica_map[t] == physical)
+                *s_temp_idx = t;
+        }
+    }
+    __syncthreads();
+    return pt.betas[*s_temp_idx];
+}
+
+/**
  * @brief Dense DA update with all per-spin state held in registers.
  *
  * Thread tid owns spins i = tid + k·blockDim for k < K.  ΔE values sit in
@@ -358,11 +434,24 @@ __launch_bounds__(1024) __global__
  * neg_log[K] while the J row is in flight.  Larger K would spill with that
  * extra array, so it generates each Philox block inside the acceptance test.
  *
- * Grid:  (n_replicas, 1, 1) — one block per temperature index
+ * **Persistent PT variant** (kPersistentPT, cooperative launch): block (p, b)
+ * stays physical replica p of read b for every sweep of the run, so its state
+ * never leaves registers.  Every pt.exchange_interval sweeps the replicas
+ * publish their energies, the grid synchronises once, and warp 0 of every
+ * block replays the read's exchange step on its own shared-memory copy of the
+ * replica map and exchange RNG states.  All copies see the same inputs and
+ * reach the same map; the block then reads its new temperature from it.
+ * Moving temperatures instead of replica state is the same permutation as the
+ * per-round path's map, and each replica's state, random streams and β are
+ * the same in both, so the two paths give bit-identical results.
+ *
+ * Grid:  (n_replicas, num_batches, 1) — one block per temperature index
+ *        (per physical replica when persistent) and read
  * Block: multiple of 32, with K·blockDim ≥ n_spins
  */
-template <typename FloatT, int K>
-__launch_bounds__(1024, 1) __global__ void daUpdateDenseRegKernel(DenseUpdateParams<FloatT> p) {
+template <typename FloatT, int K, bool kPersistentPT>
+__launch_bounds__(1024, 1) __global__
+    void daUpdateDenseRegKernel(DenseUpdateParams<FloatT> p, DensePTParams<FloatT> pt) {
     static_assert(K >= 1 && K <= 32, "K must fit in a 32-bit mask");
 
     __shared__ int warp_totals[2][32];
@@ -370,24 +459,46 @@ __launch_bounds__(1024, 1) __global__ void daUpdateDenseRegKernel(DenseUpdatePar
     __shared__ int selected_index;
     __shared__ int selected_spin;
     __shared__ FloatT selected_delta_e;
+    __shared__ int pt_temp_idx;  // persistent: this replica's temperature slot
+    extern __shared__ __align__(16) unsigned char pt_shared[];  // persistent only
 
     const int tid = threadIdx.x;
     const int bdim = static_cast<int>(blockDim.x);
-    const int temp_idx = blockIdx.x;
-    const int physical = (p.replica_map != nullptr) ? p.replica_map[temp_idx] : temp_idx;
+    const int n_slots = static_cast<int>(gridDim.x);
+    const size_t read_base = static_cast<size_t>(blockIdx.y) * n_slots;
+    const uint64_t seed = (p.read_seeds != nullptr) ? p.read_seeds[blockIdx.y] : p.rng_seed;
+    const int temp_idx = blockIdx.x;  // per-round launches only
+    // Read-local physical replica: keys the random streams.
+    const int physical = kPersistentPT                ? static_cast<int>(blockIdx.x)
+                         : (p.replica_map != nullptr) ? p.replica_map[read_base + temp_idx]
+                                                      : temp_idx;
+    const size_t slot = read_base + static_cast<size_t>(physical);
     const int n_spins = p.n_spins;
 
-    int8_t* g_spins = p.spins + static_cast<size_t>(physical) * n_spins;
-    FloatT* g_delta_e = p.delta_e + static_cast<size_t>(physical) * n_spins;
+    int8_t* g_spins = p.spins + slot * n_spins;
+    FloatT* g_delta_e = p.delta_e + slot * n_spins;
     const FloatT* my_betas =
         p.per_replica_schedule ? (p.betas + static_cast<size_t>(temp_idx) * p.num_sweeps) : p.betas;
+
+    // Persistent: this block's copy of the read's exchange RNG states and map.
+    curandState* s_exchange_rng = reinterpret_cast<curandState*>(pt_shared);
+    int* s_replica_map = reinterpret_cast<int*>(s_exchange_rng + n_slots);
+    if constexpr (kPersistentPT) {
+        for (int t = tid; t < n_slots; t += bdim) {
+            s_exchange_rng[t] = pt.exchange_rng[read_base + t];
+            s_replica_map[t] = pt.replica_map[read_base + t];
+            if (s_replica_map[t] == physical)
+                pt_temp_idx = t;
+        }
+        __syncthreads();
+    }
 
     // Thread 0 computes each sweep's selection word one sweep ahead into
     // selection_words[sweep & 1]; it is read after that sweep's scan barrier.
     // The buffer is rewritten only after the next barrier, once every thread
     // has read it.
     if (tid == 0 && p.num_sweeps > 0)
-        selection_words[0] = selectionWord(p.rng_seed, p.sweep_offset, physical);
+        selection_words[0] = selectionWord(seed, p.sweep_offset, physical);
 
     // ---- Load owned state into registers ----
     FloatT de[K];
@@ -404,8 +515,8 @@ __launch_bounds__(1024, 1) __global__ void daUpdateDenseRegKernel(DenseUpdatePar
                 negative |= 1u << k;
         }
     }
-    FloatT offset = (p.offsets != nullptr) ? p.offsets[physical] : static_cast<FloatT>(0);
-    FloatT energy = (p.energies != nullptr) ? p.energies[physical] : static_cast<FloatT>(0);
+    FloatT offset = (p.offsets != nullptr) ? p.offsets[slot] : static_cast<FloatT>(0);
+    FloatT energy = (p.energies != nullptr) ? p.energies[slot] : static_cast<FloatT>(0);
 
     // Prefetching keeps K extra values live; the cut-offs are where ptxas
     // starts spilling under the 64-register budget (sm_80).
@@ -415,27 +526,45 @@ __launch_bounds__(1024, 1) __global__ void daUpdateDenseRegKernel(DenseUpdatePar
     constexpr int kPerBlock = kPhiloxValuesPerBlock<FloatT>;
     FloatT neg_log[kPrefetchDraws ? K : 1];
     AcceptanceDraws<FloatT, kPrefetchDraws ? K : kPerBlock> draws;
+    // Per-round launches: next sweep's β from the schedule.  Persistent: the
+    // β of the current temperature slot, constant between exchange steps.
     FloatT beta_next = static_cast<FloatT>(1);
     if (p.num_sweeps > 0) {
         if constexpr (kPrefetchDraws)
-            draws.prepare(neg_log, p.rng_seed, p.sweep_offset, /*fresh=*/true, tid, physical);
-        beta_next = my_betas[0];
+            draws.prepare(neg_log, seed, p.sweep_offset, /*fresh=*/true, tid, physical);
+        if constexpr (kPersistentPT)
+            beta_next = pt.betas[pt_temp_idx];
+        else
+            beta_next = my_betas[0];
     }
+
+    // Persistent: sweeps left before the next exchange step.
+    int sweeps_to_exchange = pt.exchange_interval;
 
     // Work for the next sweep that does not depend on the current selection.
     auto prepare_next_sweep = [&](unsigned int next_global_sweep, int next_sweep) {
         if constexpr (kPrefetchDraws)
-            draws.prepare(neg_log, p.rng_seed, next_global_sweep, /*fresh=*/false, tid, physical);
+            draws.prepare(neg_log, seed, next_global_sweep, /*fresh=*/false, tid, physical);
         if (tid == 0)
-            selection_words[next_sweep & 1] =
-                selectionWord(p.rng_seed, next_global_sweep, physical);
+            selection_words[next_sweep & 1] = selectionWord(seed, next_global_sweep, physical);
     };
 
     for (int sweep = 0; sweep < p.num_sweeps; ++sweep) {
+        if constexpr (kPersistentPT) {
+            // ---- 0. Exchange step between rounds (every block reaches it) ----
+            if (sweeps_to_exchange == 0) {
+                beta_next = persistentExchangeStep<FloatT>(pt, sweep / pt.exchange_interval, energy,
+                                                           &pt_temp_idx);
+                sweeps_to_exchange = pt.exchange_interval;
+            }
+            --sweeps_to_exchange;
+        }
         const FloatT inv_beta = inverseOf(beta_next);
         const bool has_next = (sweep + 1 < p.num_sweeps);
-        if (has_next)
-            beta_next = __ldg(&my_betas[sweep + 1]);
+        if constexpr (!kPersistentPT) {
+            if (has_next)
+                beta_next = __ldg(&my_betas[sweep + 1]);
+        }
         const unsigned int global_sweep = p.sweep_offset + static_cast<unsigned int>(sweep);
 
         // ---- 1. Acceptance bitmask ----
@@ -449,7 +578,7 @@ __launch_bounds__(1024, 1) __global__ void daUpdateDenseRegKernel(DenseUpdatePar
         } else {
 #pragma unroll
             for (int g = 0; g < K / kPerBlock; ++g) {
-                const uint4 block = acceptanceBlock(p.rng_seed, global_sweep, g, tid, physical);
+                const uint4 block = acceptanceBlock(seed, global_sweep, g, tid, physical);
 #pragma unroll
                 for (int j = 0; j < kPerBlock; ++j) {
                     const int k = g * kPerBlock + j;
@@ -536,9 +665,18 @@ __launch_bounds__(1024, 1) __global__ void daUpdateDenseRegKernel(DenseUpdatePar
     }
     if (tid == 0) {
         if (p.energies != nullptr)
-            p.energies[physical] = energy;
+            p.energies[slot] = energy;
         if (p.offsets != nullptr)
-            p.offsets[physical] = offset;
+            p.offsets[slot] = offset;
+    }
+    if constexpr (kPersistentPT) {
+        // Every copy holds the same map and RNG states; one block stores them.
+        if (blockIdx.x == 0) {
+            for (int t = tid; t < n_slots; t += bdim) {
+                pt.replica_map[read_base + t] = s_replica_map[t];
+                pt.exchange_rng[read_base + t] = s_exchange_rng[t];
+            }
+        }
     }
 }
 
@@ -557,7 +695,7 @@ __launch_bounds__(1024, 1) __global__ void daUpdateDenseRegKernel(DenseUpdatePar
  * float allows two resident 1024-thread blocks per SM (32 registers); double
  * needs more registers to avoid spills and allows one.
  *
- * Grid:  (n_replicas, 1, 1)
+ * Grid:  (n_replicas, num_batches, 1)
  * Block: multiple of 32, at most 1024
  */
 template <typename FloatT>
@@ -572,19 +710,24 @@ __launch_bounds__(1024, std::is_same_v<FloatT, double> ? 1 : 2) __global__
     const int tid = threadIdx.x;
     const int bdim = static_cast<int>(blockDim.x);
     const int temp_idx = blockIdx.x;
-    const int physical = (p.replica_map != nullptr) ? p.replica_map[temp_idx] : temp_idx;
+    const size_t read_base = static_cast<size_t>(blockIdx.y) * gridDim.x;
+    const uint64_t seed = (p.read_seeds != nullptr) ? p.read_seeds[blockIdx.y] : p.rng_seed;
+    // Read-local physical replica: keys the random streams.
+    const int physical =
+        (p.replica_map != nullptr) ? p.replica_map[read_base + temp_idx] : temp_idx;
+    const size_t slot = read_base + static_cast<size_t>(physical);
     const int n_spins = p.n_spins;
 
-    int8_t* spins = p.spins + static_cast<size_t>(physical) * n_spins;
-    FloatT* delta_e = p.delta_e + static_cast<size_t>(physical) * n_spins;
+    int8_t* spins = p.spins + slot * n_spins;
+    FloatT* delta_e = p.delta_e + slot * n_spins;
     const FloatT* my_betas =
         p.per_replica_schedule ? (p.betas + static_cast<size_t>(temp_idx) * p.num_sweeps) : p.betas;
 
-    FloatT offset = (p.offsets != nullptr) ? p.offsets[physical] : static_cast<FloatT>(0);
-    FloatT energy = (p.energies != nullptr) ? p.energies[physical] : static_cast<FloatT>(0);
+    FloatT offset = (p.offsets != nullptr) ? p.offsets[slot] : static_cast<FloatT>(0);
+    FloatT energy = (p.energies != nullptr) ? p.energies[slot] : static_cast<FloatT>(0);
     FloatT beta_next = (p.num_sweeps > 0) ? my_betas[0] : static_cast<FloatT>(1);
     if (tid == 0 && p.num_sweeps > 0)
-        selection_words[0] = selectionWord(p.rng_seed, p.sweep_offset, physical);
+        selection_words[0] = selectionWord(seed, p.sweep_offset, physical);
 
     for (int sweep = 0; sweep < p.num_sweeps; ++sweep) {
         const FloatT inv_beta = inverseOf(beta_next);
@@ -601,7 +744,7 @@ __launch_bounds__(1024, std::is_same_v<FloatT, double> ? 1 : 2) __global__
             for (int i = tid; i < n_spins; i += bdim, ++k) {
                 const int j = k % kPerBlock;
                 if (j == 0)
-                    block = acceptanceBlock(p.rng_seed, global_sweep, k / kPerBlock, tid, physical);
+                    block = acceptanceBlock(seed, global_sweep, k / kPerBlock, tid, physical);
                 if (delta_e[i] - offset <= philox_neg_log<FloatT>(block, j) * inv_beta)
                     ++count;
             }
@@ -610,8 +753,7 @@ __launch_bounds__(1024, std::is_same_v<FloatT, double> ? 1 : 2) __global__
         const BlockScanResult scan = blockExclusiveScan(count, warp_totals[sweep & 1]);
         const unsigned int sel_word = selection_words[sweep & 1];
         if (tid == 0 && has_next)
-            selection_words[(sweep + 1) & 1] =
-                selectionWord(p.rng_seed, global_sweep + 1u, physical);
+            selection_words[(sweep + 1) & 1] = selectionWord(seed, global_sweep + 1u, physical);
         if (scan.total == 0) {
             offset += p.offset_delta;
             continue;
@@ -626,7 +768,7 @@ __launch_bounds__(1024, std::is_same_v<FloatT, double> ? 1 : 2) __global__
             for (int i = tid; i < n_spins; i += bdim, ++k) {
                 const int j = k % kPerBlock;
                 if (j == 0)
-                    block = acceptanceBlock(p.rng_seed, global_sweep, k / kPerBlock, tid, physical);
+                    block = acceptanceBlock(seed, global_sweep, k / kPerBlock, tid, physical);
                 if (delta_e[i] - offset <= philox_neg_log<FloatT>(block, j) * inv_beta) {
                     if (remaining == 0) {
                         selected_index = i;
@@ -661,9 +803,9 @@ __launch_bounds__(1024, std::is_same_v<FloatT, double> ? 1 : 2) __global__
 
     if (tid == 0) {
         if (p.energies != nullptr)
-            p.energies[physical] = energy;
+            p.energies[slot] = energy;
         if (p.offsets != nullptr)
-            p.offsets[physical] = offset;
+            p.offsets[slot] = offset;
     }
 }
 
@@ -671,11 +813,10 @@ __launch_bounds__(1024, std::is_same_v<FloatT, double> ? 1 : 2) __global__
 // Host-side launchers
 // ============================================================================
 
-template <typename FloatT>
-void launchDenseUpdate(const DenseUpdateParams<FloatT>& params, int n_replicas, int threads,
-                       int reg_k, cudaStream_t stream) {
-    if (n_replicas <= 0)
-        return;
+namespace {
+
+/// Reject launch shapes the dense update kernels cannot run.
+void validateDenseLaunchShape(int n_spins, int threads, int reg_k) {
     // Both kernels scan with full-warp shuffles, and the register kernel only
     // touches spins i < reg_k × threads.
     if (threads < 32 || threads > 1024 || threads % 32 != 0) {
@@ -683,39 +824,137 @@ void launchDenseUpdate(const DenseUpdateParams<FloatT>& params, int n_replicas, 
             "Dense update block size must be a multiple of 32 in [32, 1024], got " +
             std::to_string(threads));
     }
-    if (reg_k > 0 && static_cast<long long>(reg_k) * threads < params.n_spins) {
+    if (reg_k > 0 && static_cast<long long>(reg_k) * threads < n_spins) {
         throw std::invalid_argument("Register-resident dense kernel covers " +
                                     std::to_string(static_cast<long long>(reg_k) * threads) +
                                     " spins (K=" + std::to_string(reg_k) + " x " +
                                     std::to_string(threads) +
-                                    " threads) but n_spins=" + std::to_string(params.n_spins));
+                                    " threads) but n_spins=" + std::to_string(n_spins));
     }
+}
+
+[[noreturn]] void throwUnsupportedRegK(int reg_k) {
+    throw std::invalid_argument("Unsupported register-resident elements per thread: " +
+                                std::to_string(reg_k));
+}
+
+/// The register-resident kernel instantiation for @p reg_k, or nullptr.
+template <typename FloatT, bool kPersistentPT>
+const void* denseRegKernel(int reg_k) {
     switch (reg_k) {
-        case 0:
-            daUpdateDenseKernel<FloatT><<<n_replicas, threads, 0, stream>>>(params);
-            break;
         case 1:
-            daUpdateDenseRegKernel<FloatT, 1><<<n_replicas, threads, 0, stream>>>(params);
-            break;
+            return reinterpret_cast<const void*>(&daUpdateDenseRegKernel<FloatT, 1, kPersistentPT>);
         case 2:
-            daUpdateDenseRegKernel<FloatT, 2><<<n_replicas, threads, 0, stream>>>(params);
-            break;
+            return reinterpret_cast<const void*>(&daUpdateDenseRegKernel<FloatT, 2, kPersistentPT>);
         case 4:
-            daUpdateDenseRegKernel<FloatT, 4><<<n_replicas, threads, 0, stream>>>(params);
-            break;
+            return reinterpret_cast<const void*>(&daUpdateDenseRegKernel<FloatT, 4, kPersistentPT>);
         case 8:
-            daUpdateDenseRegKernel<FloatT, 8><<<n_replicas, threads, 0, stream>>>(params);
-            break;
+            return reinterpret_cast<const void*>(&daUpdateDenseRegKernel<FloatT, 8, kPersistentPT>);
         case 16:
-            if constexpr (kDenseRegMaxK<FloatT> >= 16) {
-                daUpdateDenseRegKernel<FloatT, 16><<<n_replicas, threads, 0, stream>>>(params);
-                break;
-            }
-            [[fallthrough]];
+            if constexpr (kDenseRegMaxK<FloatT> >= 16)
+                return reinterpret_cast<const void*>(
+                    &daUpdateDenseRegKernel<FloatT, 16, kPersistentPT>);
+            return nullptr;
         default:
-            throw std::invalid_argument("Unsupported register-resident elements per thread: " +
-                                        std::to_string(reg_k));
+            return nullptr;
     }
+}
+
+}  // namespace
+
+template <typename FloatT>
+void launchDenseUpdate(const DenseUpdateParams<FloatT>& params, int n_replicas, int threads,
+                       int reg_k, cudaStream_t stream, int num_batches) {
+    if (n_replicas <= 0 || num_batches <= 0)
+        return;
+    validateDenseLaunchShape(params.n_spins, threads, reg_k);
+    if (num_batches > 65535) {
+        throw std::invalid_argument("Dense update supports at most 65535 batched reads, got " +
+                                    std::to_string(num_batches));
+    }
+    const dim3 grid(static_cast<unsigned int>(n_replicas), static_cast<unsigned int>(num_batches));
+    if (reg_k == 0) {
+        daUpdateDenseKernel<FloatT><<<grid, threads, 0, stream>>>(params);
+    } else {
+        const void* kernel = denseRegKernel<FloatT, false>(reg_k);
+        if (kernel == nullptr)
+            throwUnsupportedRegK(reg_k);
+        DenseUpdateParams<FloatT> update = params;
+        DensePTParams<FloatT> unused_pt;
+        void* args[] = {&update, &unused_pt};
+        CUDA_CHECK(cudaLaunchKernel(kernel, grid, dim3(static_cast<unsigned int>(threads)), args, 0,
+                                    stream));
+    }
+    CUDA_CHECK_LAST_ERROR();
+}
+
+template <typename FloatT>
+int densePTPersistentMaxBatches(int n_replicas, int threads, int reg_k) {
+    if (n_replicas < 2 || threads < 32 || threads > 1024 || threads % 32 != 0)
+        return 0;
+    const void* kernel = denseRegKernel<FloatT, true>(reg_k);
+    const size_t shared_bytes = densePTDynamicShared(n_replicas);
+    if (kernel == nullptr || shared_bytes > kDensePTMaxDynamicShared)
+        return 0;
+    // Code generated for compute capability < 6.0 has no grid sync (see
+    // persistentExchangeStep), even when JIT-compiled for a newer device.
+    cudaFuncAttributes attributes{};
+    CUDA_CHECK(cudaFuncGetAttributes(&attributes, kernel));
+    if (attributes.ptxVersion < 60)
+        return 0;
+
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    int cooperative = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&cooperative, cudaDevAttrCooperativeLaunch, device));
+    if (!cooperative)
+        return 0;
+    int sm_count = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
+    int blocks_per_sm = 0;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, threads,
+                                                             shared_bytes));
+    const long long resident = static_cast<long long>(blocks_per_sm) * sm_count;
+    return static_cast<int>(std::min<long long>(resident / n_replicas, 65535));
+}
+
+template <typename FloatT>
+bool launchDensePTPersistent(const DenseUpdateParams<FloatT>& params,
+                             const DensePTParams<FloatT>& pt, int n_replicas, int num_batches,
+                             int threads, int reg_k, cudaStream_t stream) {
+    if (n_replicas <= 0 || num_batches <= 0)
+        return true;
+    validateDenseLaunchShape(params.n_spins, threads, reg_k);
+    if (pt.exchange_interval < 1) {
+        throw std::invalid_argument("Persistent PT needs exchange_interval >= 1, got " +
+                                    std::to_string(pt.exchange_interval));
+    }
+    const void* kernel = denseRegKernel<FloatT, true>(reg_k);
+    if (kernel == nullptr)
+        throwUnsupportedRegK(reg_k);
+
+    DenseUpdateParams<FloatT> update = params;
+    DensePTParams<FloatT> pt_args = pt;
+    void* args[] = {&update, &pt_args};
+    const cudaError_t err = cudaLaunchCooperativeKernel(
+        kernel, dim3(static_cast<unsigned int>(n_replicas), static_cast<unsigned int>(num_batches)),
+        dim3(static_cast<unsigned int>(threads)), args, densePTDynamicShared(n_replicas), stream);
+    if (err == cudaErrorCooperativeLaunchTooLarge) {
+        (void)cudaGetLastError();  // not sticky: clear it and let the caller fall back
+        return false;
+    }
+    CUDA_CHECK(err);
+    return true;
+}
+
+void launchInitSpinsBatched(int8_t* spins, int n_spins, int replicas_per_read, int num_batches,
+                            const uint64_t* read_seeds, int threads, cudaStream_t stream) {
+    if (replicas_per_read <= 0 || num_batches <= 0)
+        return;
+    const dim3 grid(static_cast<unsigned int>(replicas_per_read),
+                    static_cast<unsigned int>(num_batches));
+    initSpinsBatchedKernel<<<grid, threads, 0, stream>>>(spins, n_spins, replicas_per_read,
+                                                         read_seeds);
     CUDA_CHECK_LAST_ERROR();
 }
 
@@ -747,10 +986,18 @@ void launchDenseEnergy(const int8_t* spins, const FloatT* h, const FloatT* J, Fl
 }
 
 // Explicit instantiations
-template void launchDenseUpdate<float>(const DenseUpdateParams<float>&, int, int, int,
-                                       cudaStream_t);
+template void launchDenseUpdate<float>(const DenseUpdateParams<float>&, int, int, int, cudaStream_t,
+                                       int);
 template void launchDenseUpdate<double>(const DenseUpdateParams<double>&, int, int, int,
-                                        cudaStream_t);
+                                        cudaStream_t, int);
+template int densePTPersistentMaxBatches<float>(int, int, int);
+template int densePTPersistentMaxBatches<double>(int, int, int);
+template bool launchDensePTPersistent<float>(const DenseUpdateParams<float>&,
+                                             const DensePTParams<float>&, int, int, int, int,
+                                             cudaStream_t);
+template bool launchDensePTPersistent<double>(const DenseUpdateParams<double>&,
+                                              const DensePTParams<double>&, int, int, int, int,
+                                              cudaStream_t);
 template void launchInitialDeltaE<float>(const int8_t*, const float*, const float*, float*, int,
                                          int, cudaStream_t);
 template void launchInitialDeltaE<double>(const int8_t*, const double*, const double*, double*, int,

@@ -117,24 +117,41 @@ Flow mirrors dense DA but uses CSR arrays and sparse kernels:
 
 ## 4.3 PT engines (`pt_sample_gpu`, `pt_sample_sparse_gpu`)
 
-PT is host-orchestrated in rounds (not a single full-run kernel):
+### Dense (`runDensePT`, shared by `pt_sample_gpu` and `pt_exchange_stats_gpu`)
+
+1. Choose the launch mode and batch size B:
+    - `preferPersistentDensePT(reg_k, exchange_interval)` decides whether Auto tries the persistent kernel: always for register-resident K < 16, and for K = 16 (float) only while `exchange_interval ≤ 10`. That variant spills under the 64-register cap and its sweep costs ~7% more; on an A800 per-round launches win from about 10 sweeps per round.
+    - `densePTPersistentMaxBatches` returns how many reads of `num_replicas` blocks can be co-resident (occupancy × SMs). It returns 0 in four cases: the generic kernel; no cooperative-launch support; kernel code generated for compute capability < 6.0 (no grid sync); and a read whose exchange RNG states and map exceed the 32 KB dynamic shared-memory budget (about 630 replicas).
+    - B = min(`num_reads`, 65535 (grid y), reads that fit in VRAM, persistent capacity). On the per-round path the persistent capacity is replaced by `maxRoundBatchReads`: 8 replica slots per SM. Beyond that every SM already has blocks queued, so a larger B would only hold more VRAM. `estimateVramDensePT(n, R, EI, B)` counts the shared model buffers once and the replica state B times. If one read does not fit, the existing "insufficient GPU memory" error is raised.
+2. Allocate one pool: model (`h`, `J`, `betas`, `d_pt_schedule`), then `[B × R]` replica state (`spins`, `delta_e`, `energies`, `offsets`, 2× `energy_exchange`, `replica_map`, exchange RNG), plus per-read seeds.
+3. For each batch of B reads (read b owns replica slots `[b·R, (b+1)·R)`):
+    - upload per-read seeds (`generate_pt_actual_seed` / `generate_pt_exchange_seed` of the read index),
+    - seed exchange RNG state t of read b with `curand_init(seed_b, t, 0)`, reset each map to identity, initialize spins per read seed, compute initial `delta_e` and energies over all B·R slots, zero offsets,
+    - **persistent**: one `launchDensePTPersistent` runs all `num_sweeps` (section 5.2),
+    - **per-round** (otherwise, or if the cooperative launch is refused): `launchDenseUpdate(..., num_batches = B)` for `min(exchange_interval, remaining)` sweeps, then `launchPtExchangeRound` for all B reads. The schedule is re-uploaded whenever the round length changes,
+    - sampling: recompute energies from the final spins, sync, then copy each read's lowest-energy replica.
+4. Random streams are keyed by (read seed, read-local physical index), so every read returns the same sample whatever B or the launch mode.
+
+### Sparse (`pt_sample_sparse_gpu`)
+
+Host-orchestrated in rounds, one read at a time:
 
 1. Allocate model + replica state buffers (`spins`, `delta_e`, `energies`, `replica_map`, RNG states, `d_pt_schedule`, persistent `d_offsets`).
 2. Track the round length the device schedule `d_pt_schedule` is laid out for. The update kernel reads it as `betas[temp_idx * sweeps_this_round + s]`, so the constant per-replica block (shape `[num_replicas * sweeps_this_round]`) is uploaded before any round whose length differs from the current layout: the first round, a shorter final round, and the first round of the next read.
 3. For each read:
-    - initialize exchange RNG states (and selection RNG states in sparse mode),
+    - initialize exchange and selection RNG states,
     - reset `replica_map` to identity,
     - initialize spins and initial `delta_e`,
     - compute initial energies once,
     - zero persistent offsets.
 4. While `sweeps_done < num_sweeps`:
     - run DA update kernel for `sweeps_this_round = min(exchange_interval, remaining)`,
-    - attempt exchanges (even parity then odd parity) if more sweeps remain.
+    - attempt exchanges (`launchPtExchangeRound`: even parity then odd parity) if more sweeps remain.
 5. End of read (GPU path): recompute every replica energy from its final spins (the incrementally tracked values accumulate rounding error), sync, copy replica energies to host, pick lowest-energy replica, copy only that sample to output. CPU fallback PT returns the final coldest-replica state.
 
 ## 4.4 PT exchange statistics engines
 
-`pt_exchange_stats_gpu` and `pt_exchange_stats_sparse_gpu` run short PT rounds and collect per-pair attempt/accept counts on device.
+`pt_exchange_stats_gpu` (dense, batched as in 4.3) and `pt_exchange_stats_sparse_gpu` run short PT rounds and collect per-pair attempt/accept counts on device.
 
 - Warmup exchange cycles are skipped from counting (`computeAdaptWarmupExchangeCycles`).
 - Final output is acceptance rate per adjacent pair: `accepts / attempts`.
@@ -145,7 +162,8 @@ PT is host-orchestrated in rounds (not a single full-run kernel):
 
 ## 5.1 Common initialization kernels
 
-- `initRngStates`: initializes small per-replica `curandState` arrays (PT exchange RNG; sparse selection RNG).
+- `initRngStates`: initializes small per-replica `curandState` arrays (sparse PT exchange RNG; sparse selection RNG). Dense PT seeds each read's exchange states with `launchInitExchangeRngStates`.
+- `initSpinsBatchedKernel` (via `launchInitSpinsBatched`): `initSpinsKernel` for reads batched along grid y, one seed per read.
 - `initSpinsKernel`: stateless Philox-based spin initialization (`±1`).
 - `computeInitialDeltaEKernel` (via `launchInitialDeltaE`): one warp per row reads `J[i][·]` contiguously and reduces with shuffles, looping over replicas so the row is reused from cache.
 - `computeEnergyKernel` (via `launchDenseEnergy`): one block per replica, one warp per row over the upper triangle, reduced in a fixed order (deterministic).
@@ -167,10 +185,15 @@ PT is host-orchestrated in rounds (not a single full-run kernel):
     5. If no flip, increase offset by `offset_delta` (the sweep costs one barrier).
 - No RNG state is stored; candidate enumeration order does not affect the uniform choice, so the transition probabilities equal the parallel-trial DA of Aramon et al. (2019).
 - Optional PT-specific state:
-    - `replica_map` maps temperature slot to physical replica,
+    - `replica_map` maps temperature slot to read-local physical replica,
     - `sweep_offset` preserves Philox counter continuity across relaunches,
     - `offsets` persists dynamic offsets across relaunches,
-    - `energies` tracks running energies incrementally.
+    - `energies` tracks running energies incrementally,
+    - `read_seeds` gives each read batched along grid y its own seed (block `(t, b)` uses replica slots of read b).
+- **Persistent PT variant** (`daUpdateDenseRegKernel<FloatT, K, true>`, `launchDensePTPersistent`, cooperative launch):
+    - Block `(p, b)` is physical replica p of read b for the whole run, so ΔE, spins, offset and energy stay in registers.
+    - Every `exchange_interval` sweeps: thread 0 publishes the energy to `energy_exchange[step & 1]` (two halves, because a block may publish step s + 1 while a slower one still reads step s). Then comes one `grid.sync()`. Warp 0 of **every** block then replays the read's exchange step on its own shared-memory copy of the replica map and exchange RNG states. All copies see the same inputs, so they reach the same map, and the block reads its new β from it. Block 0 of each read counts statistics and writes the map and RNG states back at the end.
+    - Moving temperatures rather than replica state is the same permutation as the per-round path's map, and each replica's state, random streams and β are unchanged. Both paths therefore produce bit-identical samples, energies and statistics. `PTEngineTest.PersistentMatchesMultiLaunch` checks samples and energies for every K; `PTEngineTest.ExchangeStatsMatchAcrossLaunchModes` checks statistics at K = 1.
 
 ## 5.3 Sparse DA update (`daUpdateSparseKernel`)
 
@@ -179,23 +202,25 @@ PT is host-orchestrated in rounds (not a single full-run kernel):
 - Candidate selection uses thread 0 linear scan over accepted spins (uniform by index among accepted set).
 - Same PT extension points as dense (`replica_map`, `sweep_offset`, persistent `offsets`, incremental `energies`).
 
-## 5.4 PT exchange kernel (`ptExchangeKernel`)
+## 5.4 PT exchange step (`ptExchangePair`, `launchPtExchangeRound`)
 
 - Uses `replica_map` indirection (zero-copy exchange).
-- For adjacent pair `(k, k+1)`:
+- For adjacent pair `(k, k+1)` (`ptExchangePair`, shared by every exchange path):
     - physical replicas `r1=replica_map[k]`, `r2=replica_map[k+1]`,
     - acceptance with `delta=(beta[k+1]-beta[k])*(E[r1]-E[r2])`,
-    - accept if `delta <= 0` or by an equivalent log-domain test `log(u) <= -delta` (`u∈(0,1]`), i.e. Metropolis `min(1, exp(-delta))`.
+    - accept if `delta <= 0` or by an equivalent log-domain test `log(u) <= -delta` (`u∈(0,1]`, from the RNG state of slot k), i.e. Metropolis `min(1, exp(-delta))`.
+- One exchange step (`ptExchangeStep`) handles all even pairs, synchronizes, then handles all odd pairs against the updated map. `launchPtExchangeRound` runs it with one block per read; the persistent kernel runs it on warp 0.
 - Accepting exchange swaps only `replica_map` entries.
-- Stats arrays (`attempt_counts`, `accept_counts`) are optional and used during adaptation stat collection.
+- Stats arrays (`attempt_counts`, `accept_counts`) are optional and used during adaptation stat collection; they are summed over reads with atomics.
 
 ## 5.5 Parallelism mapping
 
-- **Replica/Read axis**: `blockIdx.x`.
+- **Replica/Read axis**: `blockIdx.x` (dense PT: replica within a read, with reads batched along `blockIdx.y`).
 - **Spin axis inside replica**: `threadIdx.x` with strided loops.
 - **Time axis**:
     - DA: inside one kernel launch.
-    - PT: partitioned into host-controlled rounds of up to `exchange_interval` sweeps.
+    - Dense PT (persistent): inside one cooperative launch, with a grid barrier per exchange step.
+    - PT otherwise: partitioned into host-controlled rounds of up to `exchange_interval` sweeps.
 
 ---
 

@@ -1,110 +1,118 @@
 /**
  * @file pt_exchange.cu
- * @brief Parallel Tempering replica exchange kernel
+ * @brief Parallel Tempering replica exchange kernels and their launcher.
  *
  * Implements zero-copy replica exchange by swapping indices in replica_map.
+ * Buffers hold num_batches independent reads back to back: read b owns
+ * entries [b × num_replicas, (b + 1) × num_replicas) of replica_map, the
+ * energies and the exchange RNG states, and its map values are read-local
+ * physical indices.
  */
 
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
-#include <cmath>
-#include <type_traits>
+#include <algorithm>
+#include <cstdint>
+
+#include "../utils/cuda_check.cuh"
+#include "../utils/kernel_forward_decl.cuh"
+#include "pt_exchange_pair.cuh"
 
 namespace digitalannealer {
 
+namespace {
+
+/// Threads of one exchange block; each takes one pair per parity pass.
+constexpr int kExchangeThreads = 128;
+
+/// Threads per block of the small per-replica initialisation kernels.
+constexpr int kReplicaInitThreads = 256;
+
+}  // namespace
+
 /**
- * @brief Attempt replica exchanges between adjacent temperature pairs
+ * @brief One exchange step (even pairs, then odd pairs) for every read.
  *
- * Uses the Metropolis criterion for exchange acceptance:
- * Accept with probability min(1, exp(-(beta_{k+1} - beta_k) * (E_k - E_{k+1})))
- *
- * Grid: 1D grid
- * Block: One thread per valid pair for the given parity:
- *   - Even parity (0): pairs (0,1), (2,3), (4,5), ...
- *   - Odd parity (1): pairs (1,2), (3,4), (5,6), ...
+ * Grid:  (num_batches, 1, 1) — one block per read
+ * Block: any size; threads stride over the pairs of a parity pass
  */
 template <typename FloatT>
-__global__ void ptExchangeKernel(
-    int* replica_map,        // [num_replicas] maps temp_idx -> physical_replica_idx
-    const FloatT* energies,  // [num_replicas] energy of each physical replica
-    const FloatT* betas,     // [num_replicas] inverse temperatures
-    curandState* rng_state,  // Per-temperature RNG states for exchange decisions
-    int num_replicas,
-    int exchange_parity,  // 0: even pairs (0-1, 2-3, ...), 1: odd pairs (1-2, 3-4, ...)
-    int* attempt_counts,  // Optional [num_replicas-1]: per-pair attempt counter (nullptr = skip)
-    int* accept_counts)   // Optional [num_replicas-1]: per-pair accept counter (nullptr = skip)
-{
-    int pair_idx = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void ptExchangeRoundKernel(int* replica_map, const FloatT* energies, const FloatT* betas,
+                                      curandState* rng_states, int num_replicas,
+                                      int* attempt_counts, int* accept_counts) {
+    const size_t base = static_cast<size_t>(blockIdx.x) * num_replicas;
+    ptExchangeStep(replica_map + base, energies + base, betas, rng_states + base, num_replicas,
+                   static_cast<int>(threadIdx.x), static_cast<int>(blockDim.x), attempt_counts,
+                   accept_counts, PtExchangeBlockSync{});
+}
 
-    // Determine which pair this thread handles
-    int k = exchange_parity + 2 * pair_idx;
-
-    if (k + 1 >= num_replicas)
+template <typename FloatT>
+void launchPtExchangeRound(int* replica_map, const FloatT* energies, const FloatT* betas,
+                           curandState* rng_states, int num_replicas, int num_batches,
+                           cudaStream_t stream, int* attempt_counts, int* accept_counts) {
+    if (num_replicas < 2 || num_batches <= 0)
         return;
+    const int pairs_per_pass = num_replicas / 2;
+    const int threads = std::min(kExchangeThreads, ((pairs_per_pass + 31) / 32) * 32);
+    ptExchangeRoundKernel<FloatT><<<num_batches, threads, 0, stream>>>(
+        replica_map, energies, betas, rng_states, num_replicas, attempt_counts, accept_counts);
+    CUDA_CHECK_LAST_ERROR();
+}
 
-    // Record attempt (safe: each k is unique within a parity launch)
-    if (attempt_counts != nullptr) {
-        attempt_counts[k] += 1;
-    }
+template void launchPtExchangeRound<float>(int*, const float*, const float*, curandState*, int, int,
+                                           cudaStream_t, int*, int*);
+template void launchPtExchangeRound<double>(int*, const double*, const double*, curandState*, int,
+                                            int, cudaStream_t, int*, int*);
 
-    // Get physical replica indices
-    int r1 = replica_map[k];
-    int r2 = replica_map[k + 1];
-
-    // Get energies and betas
-    FloatT E1 = energies[r1];
-    FloatT E2 = energies[r2];
-    FloatT beta1 = betas[k];
-    FloatT beta2 = betas[k + 1];
-
-    // Metropolis criterion for exchange
-    FloatT delta = (beta2 - beta1) * (E1 - E2);
-
-    bool accept = (delta <= static_cast<FloatT>(0));
-    if (!accept) {
-        // Equivalent to r <= exp(-delta), but avoids exp underflow for large delta.
-        if constexpr (std::is_same_v<FloatT, double>) {
-            double r = curand_uniform_double(&rng_state[k]);  // (0, 1]
-            accept = (log(r) <= -static_cast<double>(delta));
-        } else {
-            float r = curand_uniform(&rng_state[k]);  // (0, 1]
-            accept = (__logf(r) <= -static_cast<float>(delta));
-        }
-    }
-
-    if (accept) {
-        // Swap indices (zero-copy exchange)
-        replica_map[k] = r2;
-        replica_map[k + 1] = r1;
-        if (accept_counts != nullptr) {
-            accept_counts[k] += 1;
-        }
+/**
+ * @brief Initialize every read's replica map to the identity (slot t → replica t).
+ *
+ * Called at the beginning of each PT read so replica states start at the
+ * temperature they were initialized for.
+ *
+ * Grid/Block: 1-D, must collectively cover [0, num_replicas × num_batches).
+ */
+__global__ void initReplicaMapKernel(int* replica_map, int num_replicas, int num_batches) {
+    const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < static_cast<long long>(num_replicas) * num_batches) {
+        replica_map[idx] = static_cast<int>(idx % num_replicas);
     }
 }
 
-// Explicit instantiations
-template __global__ void ptExchangeKernel<float>(int*, const float*, const float*, curandState*,
-                                                 int, int, int*, int*);
-template __global__ void ptExchangeKernel<double>(int*, const double*, const double*, curandState*,
-                                                  int, int, int*, int*);
-
 /**
- * @brief Initialize replica map to identity mapping (replica i → temperature slot i).
+ * @brief Seed each read's exchange RNG states: state t of read b gets
+ *        curand_init(seeds[b], t, 0), as a single-read initialisation would.
  *
- * Called once at the beginning of each PT read before the sweep loop.
- * Resetting to identity ensures replica states start at the temperature
- * they were initialized for and prevents stale mappings from a previous read.
- *
- * Grid/Block: 1-D, must collectively cover [0, num_replicas).
- *
- * @param replica_map   Device array of length @p num_replicas to initialize.
- * @param num_replicas  Number of replicas.
+ * Grid:  (ceil(num_replicas / blockDim), num_batches)
  */
-__global__ void initReplicaMapKernel(int* replica_map, int num_replicas) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void initExchangeRngStatesKernel(curandState* states, int num_replicas,
+                                            const uint64_t* seeds) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < num_replicas) {
-        replica_map[idx] = idx;
+        curand_init(seeds[blockIdx.y], idx, 0,
+                    &states[static_cast<size_t>(blockIdx.y) * num_replicas + idx]);
     }
+}
+
+void launchInitReplicaMap(int* replica_map, int num_replicas, int num_batches,
+                          cudaStream_t stream) {
+    const long long total = static_cast<long long>(num_replicas) * num_batches;
+    if (total <= 0)
+        return;
+    const int grid = static_cast<int>((total + kReplicaInitThreads - 1) / kReplicaInitThreads);
+    initReplicaMapKernel<<<grid, kReplicaInitThreads, 0, stream>>>(replica_map, num_replicas,
+                                                                   num_batches);
+    CUDA_CHECK_LAST_ERROR();
+}
+
+void launchInitExchangeRngStates(curandState* states, int num_replicas, int num_batches,
+                                 const uint64_t* seeds, cudaStream_t stream) {
+    if (num_replicas <= 0 || num_batches <= 0)
+        return;
+    const dim3 grid((num_replicas + kReplicaInitThreads - 1) / kReplicaInitThreads, num_batches);
+    initExchangeRngStatesKernel<<<grid, kReplicaInitThreads, 0, stream>>>(states, num_replicas,
+                                                                          seeds);
+    CUDA_CHECK_LAST_ERROR();
 }
 
 }  // namespace digitalannealer

@@ -703,6 +703,18 @@ class TestPTCoreReads:
         np.testing.assert_array_equal(samples_two[1], samples_one[0])
         assert energies_two[1] == energies_one[0]
 
+    def test_reads_split_across_batches_match_single_reads(self, mode, dtype):
+        """Dense PT runs reads in batches limited by how many blocks can be
+        co-resident; with 200 replicas an A800 fits 4 reads per batch, so six
+        reads span batches yet each must equal its own single-read run."""
+        problem = _PTCoreProblem(mode, dtype, num_replicas=200)
+        num_reads = 6
+        samples, energies = problem.sample(101, num_reads, 7, self.SEED)
+        for read in range(num_reads):
+            samples_one, energies_one = problem.sample(101, 1, 7, self.SEED + read)
+            np.testing.assert_array_equal(samples[read], samples_one[0])
+            assert energies[read] == energies_one[0]
+
     def test_exchange_stats_accumulate_independent_reads(self, mode, dtype):
         """Every read counts the same attempts per pair, so the two-read acceptance
         rate is the mean of the two single-read rates."""
