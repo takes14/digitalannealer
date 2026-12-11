@@ -2,10 +2,10 @@
 # Used by ReadTheDocs (see ../.readthedocs.yaml) to install only the
 # Python dependencies needed for Sphinx, without compiling the C++/CUDA
 # extension (which requires the CUDA toolkit).
-# Keep Sphinx-related pins aligned with [project.optional-dependencies].docs
-# in ../pyproject.toml.
-sphinx>=7.4.7
+# Keep Sphinx-related pins aligned with [dependency-groups].docs, and
+# numpy/dimod with [project].dependencies, in ../pyproject.toml.
+sphinx>=8.1.3
 sphinx-rtd-theme>=3.1.0
-myst-parser>=3.0.1
-numpy>=2.0.2
+myst-parser>=4.0.1
+numpy>=2.2.6
 dimod>=0.12.21
