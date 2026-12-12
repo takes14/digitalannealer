@@ -330,6 +330,35 @@ class TestBindingCsrGate:
                 h, row_offsets, col_indices, values, betas, 1, 0.05, 42
             )
 
+    def test_check_csr_false_skips_structure_check(self):
+        """DASampler passes check_csr=False for CSR from normalize_ising_to_sparse,
+        which already guarantees the contract; the flag must skip the O(nnz) check
+        while still running the shape checks.  A reverse-edge value mismatch is
+        used because it stays memory-safe on the GPU."""
+        import digitalannealer._core as _core
+
+        h = np.zeros(2, dtype=np.float32)
+        row_offsets = np.array([0, 1, 2], dtype=np.int32)
+        col_indices = np.array([1, 0], dtype=np.int32)
+        values = np.array([-0.5, -0.4], dtype=np.float32)
+        betas = _tiny_beta_schedule(50)
+
+        _core.da_sample_ising_sparse(
+            h, row_offsets, col_indices, values, betas, 1, 0.05, 42, check_csr=False
+        )
+        with pytest.raises(Exception, match="row_offsets length"):
+            _core.da_sample_ising_sparse(
+                h,
+                row_offsets[:2],
+                col_indices,
+                values,
+                betas,
+                1,
+                0.05,
+                42,
+                check_csr=False,
+            )
+
 
 # ---------------------------------------------------------------------------
 # 3. Dense / Sparse equivalence (requires CUDA)

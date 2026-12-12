@@ -24,8 +24,8 @@ The project is a Python API + PyBind11 + C++/CUDA backend stack:
     - per-call seed resolution.
 - Normalization utilities:
     - `normalize_ising_to_dense()` returns dense symmetric `h`, `J`, and `var_labels`. An array `J` that is already symmetric (for example from `qubo_to_ising`) is copied rather than averaged again.
-    - `normalize_ising_to_sparse()` returns `h`, CSR (`row_offsets`, `col_indices`, `values`), and `var_labels`.
-- CSR-specific Python validation helper exists (`validate_csr_structure`) and mirrors kernel-facing constraints.
+    - `normalize_ising_to_sparse()` returns `h`, CSR (`row_offsets`, `col_indices`, `values`), and `var_labels`. Its CSR satisfies every invariant in 3.2 and holds at most `2**31 - 1` entries (`ValueError` otherwise), so `DASampler` passes `check_csr=False` to the backend.
+- CSR-specific Python validation helper exists (`validate_csr_structure`) for CSR built outside the normalizer; it applies the same checks and messages as the bindings (3.2) and also runs without the extension.
 
 ## 2.2 DA schedule construction
 
@@ -75,7 +75,7 @@ Before sparse GPU entry, bindings enforce:
 - no duplicate columns per row,
 - strict symmetry: every `(i,j,v)` must have `(j,i,v)` with equal `v`.
 
-This is a hard precondition for sparse kernel correctness.
+This is a hard precondition for sparse kernel correctness. `da_sample_ising_sparse` accepts `check_csr=False` to skip this O(nnz) pass for CSR built by `normalize_ising_to_sparse`, which already guarantees it; the shape checks always run. The PT entry points always check.
 
 ## 3.3 Exposed backend API
 

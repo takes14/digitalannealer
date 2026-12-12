@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from digitalannealer.utils.normalization import _csr_row_offsets
 from digitalannealer.utils.validation import (
     normalize_ising_to_dense,
     normalize_ising_to_sparse,
@@ -88,3 +89,12 @@ def test_normalize_dense_averages_asymmetric_matrix():
 
     np.testing.assert_array_equal(J_dense, [[0.0, 2.0], [2.0, 0.0]])
     assert J_dense.dtype == np.float64
+
+
+def test_csr_row_offsets_rejects_more_entries_than_int32_indexes():
+    """The backend indexes CSR with int32, and samplers skip its CSR re-check, so
+    the normalizer itself must refuse more than 2**31 - 1 stored entries."""
+    limit = int(np.iinfo(np.int32).max)
+    np.testing.assert_array_equal(_csr_row_offsets([limit, 0]), [0, limit, limit])
+    with pytest.raises(ValueError, match="at most 2147483647"):
+        _csr_row_offsets([limit, 1])

@@ -70,6 +70,7 @@ def da_sample_ising_sparse(
     num_reads: int,
     offset_delta: float,
     seed: int,
+    check_csr: bool = True,
 ) -> tuple[NDArray[np.int8], _FloatArray]:
     """Run Digital Annealer sampling on Ising model with sparse CSR input.
 
@@ -82,11 +83,15 @@ def da_sample_ising_sparse(
         num_reads: Number of independent samples.
         offset_delta: Dynamic offset increment.
         seed: Random seed (-1 for random).
+        check_csr: Validate the CSR structure (see ``validate_csr_structure``).
+            Pass False only for CSR built by ``normalize_ising_to_sparse``;
+            invalid CSR is undefined behavior on the GPU.
 
     Returns:
         Tuple of (samples, energies).
 
     Raises:
+        ValueError: If the CSR structure is invalid (when checked).
         RuntimeError: If GPU memory is insufficient.
     """
     ...

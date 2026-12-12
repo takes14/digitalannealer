@@ -5,6 +5,8 @@ from typing import Any, NamedTuple, cast
 import numpy as np
 from numpy.typing import NDArray
 
+# The backend indexes CSR arrays with int32, so at most this many stored entries.
+_MAX_CSR_ENTRIES = int(np.iinfo(np.int32).max)
 # Elements compared per block by _is_symmetric (bounds its temporary memory).
 _SYMMETRY_CHECK_BLOCK_ELEMENTS = 1 << 22
 
@@ -50,6 +52,23 @@ def _symmetrize_dense_matrix(matrix: NDArray[np.floating[Any]]) -> NDArray[np.fl
             return matrix_arr.copy()
         return matrix_arr
     return (matrix_arr + matrix_arr.T) / 2.0
+
+
+def _csr_row_offsets(row_lengths: list[int]) -> NDArray[np.int32]:
+    """Build int32 CSR row pointers, rejecting more entries than int32 can index.
+
+    Raises:
+        ValueError: If the CSR would hold more than ``_MAX_CSR_ENTRIES`` entries.
+    """
+    offsets = np.zeros(len(row_lengths) + 1, dtype=np.int64)
+    np.cumsum(row_lengths, out=offsets[1:])
+    nnz = int(offsets[-1])
+    if nnz > _MAX_CSR_ENTRIES:
+        raise ValueError(
+            f"Sparse J needs {nnz} stored CSR entries (each coupling is stored "
+            f"twice), but the backend supports at most {_MAX_CSR_ENTRIES}"
+        )
+    return offsets.astype(np.int32)
 
 
 def _extract_ising_dict_arrays(
@@ -288,6 +307,13 @@ def normalize_ising_to_sparse(
         - Time complexity: O(nnz) for dict input, O(n²) for array input where
           nnz is the number of non-zero elements and n is the number of variables.
         - Space complexity: O(nnz) for CSR arrays plus O(n) for h and metadata.
+        - The output satisfies every invariant checked by
+          :func:`validate_csr_structure`, which lets the samplers skip the backend's
+          own re-check of it.
+
+    Raises:
+        ValueError: If the CSR would hold more than ``2**31 - 1`` entries, the
+            most the backend's int32 indices can address.
 
     Example:
         Dict input (naturally sparse):
@@ -401,12 +427,11 @@ def _dict_to_sparse(
         adjacency[i] = [(col, val) for col, val in sorted(seen.items())]
 
     # Build CSR arrays
-    row_offsets = np.zeros(n + 1, dtype=np.int32)
+    row_offsets = _csr_row_offsets([len(row) for row in adjacency])
     col_list: list[int] = []
     val_list: list[float] = []
 
     for i in range(n):
-        row_offsets[i + 1] = row_offsets[i] + len(adjacency[i])
         for col, val in adjacency[i]:
             col_list.append(col)
             val_list.append(val)
@@ -454,18 +479,20 @@ def _array_to_sparse(
     var_labels = list(range(n))
 
     # Build CSR from dense J iterating row-by-row to avoid n×n mask allocation
-    row_offsets = np.zeros(n + 1, dtype=np.int32)
+    row_lengths: list[int] = []
     col_list: list[int] = []
     val_list: list[float] = []
 
     for i in range(n):
         row = J_sym[i]
+        row_start = len(col_list)
         # Find non-zero off-diagonal elements in this row
         for j in range(n):
             if i != j and row[j] != 0.0:
                 col_list.append(j)
                 val_list.append(row[j])
-        row_offsets[i + 1] = len(col_list)
+        row_lengths.append(len(col_list) - row_start)
+    row_offsets = _csr_row_offsets(row_lengths)
 
     col_indices = np.array(col_list, dtype=np.int32)
     values = np.array(val_list, dtype=np.float64)

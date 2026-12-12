@@ -260,30 +260,8 @@ class DASampler(BaseSampler):
             memory: O(N + nnz) for the model and O(N) per read.
             Best for sparse graphs with few interactions per spin.
         """
-        h_dense, row_offsets, col_indices, values, var_labels = (
-            normalize_ising_to_sparse(h, J)
-        )
-        h_dense, values = self._cast_arrays(dtype, h_dense, values)
-        row_offsets_int32 = row_offsets.astype(np.int32, copy=False)
-        col_indices_int32 = col_indices.astype(np.int32, copy=False)
-
-        # Call C++ backend
         try:
             from digitalannealer._core import da_sample_ising_sparse
-
-            samples, energies = da_sample_ising_sparse(
-                **self._build_backend_kwargs(
-                    dtype=dtype,
-                    seed=seed,
-                    scalar_kwargs={"offset_delta": offset_delta},
-                    h=h_dense,
-                    row_offsets=row_offsets_int32,
-                    col_indices=col_indices_int32,
-                    values=values,
-                    beta_schedule=beta_schedule,
-                    num_reads=num_reads,
-                )
-            )
         except ImportError:
             # Fallback to CPU simulation using dense path
             warnings.warn(
@@ -293,15 +271,36 @@ class DASampler(BaseSampler):
                 RuntimeWarning,
                 stacklevel=2,
             )
-            h_dense_full, J_dense, _ = normalize_ising_to_dense(h, J)
-            h_dense_full, J_dense = self._cast_arrays(dtype, h_dense_full, J_dense)
+            h_dense, J_dense, var_labels = normalize_ising_to_dense(h, J)
+            h_dense, J_dense = self._cast_arrays(dtype, h_dense, J_dense)
             samples, energies = self._sample_cpu(
-                h_dense_full,
+                h_dense,
                 J_dense,
                 beta_schedule,
                 num_reads,
                 offset_delta,
                 seed,
+            )
+        else:
+            h_dense, row_offsets, col_indices, values, var_labels = (
+                normalize_ising_to_sparse(h, J)
+            )
+            h_dense, values = self._cast_arrays(dtype, h_dense, values)
+            # normalize_ising_to_sparse already guarantees the CSR contract that
+            # the backend checks, so skip the backend's O(nnz) re-validation.
+            samples, energies = da_sample_ising_sparse(
+                **self._build_backend_kwargs(
+                    dtype=dtype,
+                    seed=seed,
+                    scalar_kwargs={"offset_delta": offset_delta},
+                    h=h_dense,
+                    row_offsets=row_offsets.astype(np.int32, copy=False),
+                    col_indices=col_indices.astype(np.int32, copy=False),
+                    values=values,
+                    beta_schedule=beta_schedule,
+                    num_reads=num_reads,
+                    check_csr=False,
+                )
             )
 
         return self._build_sample_set(samples, energies, var_labels, dtype)
