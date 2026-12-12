@@ -5,6 +5,9 @@ from typing import Any, NamedTuple, cast
 import numpy as np
 from numpy.typing import NDArray
 
+# Elements compared per block by _is_symmetric (bounds its temporary memory).
+_SYMMETRY_CHECK_BLOCK_ELEMENTS = 1 << 22
+
 
 class _IsingDictArrays(NamedTuple):
     """Vectorized views of dict-based Ising inputs."""
@@ -21,9 +24,31 @@ def _as_float64_vector(values: NDArray[np.floating[Any]]) -> NDArray[np.float64]
     return np.asarray(values, dtype=np.float64)
 
 
+def _is_symmetric(matrix: NDArray[np.float64]) -> bool:
+    """Check ``matrix == matrix.T`` exactly, one block of rows at a time."""
+    n = matrix.shape[0]
+    rows_per_block = max(1, _SYMMETRY_CHECK_BLOCK_ELEMENTS // max(n, 1))
+    for start in range(0, n, rows_per_block):
+        stop = min(start + rows_per_block, n)
+        if not np.array_equal(matrix[start:stop], matrix[:, start:stop].T):
+            return False
+    return True
+
+
 def _symmetrize_dense_matrix(matrix: NDArray[np.floating[Any]]) -> NDArray[np.float64]:
-    """Return a float64 symmetric matrix using the standard average convention."""
+    """Return a new float64 symmetric matrix using the standard average convention.
+
+    An already symmetric input (e.g. the ``J`` returned by ``qubo_to_ising``) is
+    only copied: averaging it again would allocate two more ``n × n`` temporaries
+    and could overflow entries above half the float64 maximum.
+    """
     matrix_arr = np.asarray(matrix, dtype=np.float64)
+    if _is_symmetric(matrix_arr):
+        # ``asarray`` can return a new object over the caller's buffer (e.g. for
+        # ``np.matrix`` or ``np.memmap``), so test memory, not identity.
+        if np.may_share_memory(matrix_arr, matrix):
+            return matrix_arr.copy()
+        return matrix_arr
     return (matrix_arr + matrix_arr.T) / 2.0
 
 
