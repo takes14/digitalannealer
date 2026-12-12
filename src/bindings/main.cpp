@@ -506,34 +506,17 @@ PYBIND11_MODULE(_core, m) {
 
     m.def(
         "check_vram_dense_da",
-        [](int n_spins, int n_replicas, int num_sweeps, const std::string& dtype) {
-            size_t base_required;
+        [](int n_spins, int num_reads, int num_sweeps, const std::string& dtype) {
             if (dtype == "float64" || dtype == "double") {
-                base_required =
-                    digitalannealer::estimateVramDenseDA<double>(n_spins, n_replicas, num_sweeps);
+                digitalannealer::checkedDenseDAPoolBytes<double>(n_spins, num_reads, num_sweeps);
             } else if (dtype == "float32" || dtype == "float") {
-                base_required =
-                    digitalannealer::estimateVramDenseDA<float>(n_spins, n_replicas, num_sweeps);
+                digitalannealer::checkedDenseDAPoolBytes<float>(n_spins, num_reads, num_sweeps);
             } else {
                 throw std::invalid_argument("Unsupported dtype '" + dtype +
                                             "'. Supported dtypes are 'float32' and 'float64'.");
             }
-            const size_t required = digitalannealer::addPoolAlignmentOverhead(
-                base_required, digitalannealer::kDenseDAAllocCount);
-            size_t free_mem, total_mem;
-            digitalannealer::getCudaMemInfoChecked(&free_mem, &total_mem);
-            const size_t available_with_margin =
-                static_cast<size_t>(free_mem * digitalannealer::kVramSafetyMargin);
-            if (required > available_with_margin) {
-                throw std::runtime_error(
-                    "Estimated insufficient GPU memory for dense DA mode. "
-                    "Required (including pool alignment overhead): " +
-                    std::to_string(required / (1024.0 * 1024.0)) +
-                    " MB, Available with safety margin: " +
-                    std::to_string(available_with_margin / (1024.0 * 1024.0)) + " MB.");
-            }
         },
         "Check if sufficient VRAM is available for dense DA mode (throws RuntimeError if not)",
-        py::arg("n_spins"), py::arg("n_replicas"), py::arg("num_sweeps"),
+        py::arg("n_spins"), py::arg("num_reads"), py::arg("num_sweeps"),
         py::arg("dtype") = "float32");
 }

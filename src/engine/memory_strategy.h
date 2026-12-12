@@ -385,4 +385,23 @@ inline MemoryConfig selectDenseDAStrategy(int n_spins, int num_reads, int num_sw
     return cfg;
 }
 
+/**
+ * @brief Pool size of a dense DA run, checked against the free VRAM.
+ *
+ * The single source of the dense DA estimate, its alignment overhead and the
+ * insufficient-memory error, shared by da_sample_gpu and the
+ * check_vram_dense_da binding.
+ *
+ * @return Pool bytes to allocate.
+ * @throws std::runtime_error if they exceed the safety-capped free VRAM.
+ */
+template <typename FloatT>
+inline size_t checkedDenseDAPoolBytes(int n_spins, int num_reads, int num_sweeps) {
+    const size_t pool_bytes = addPoolAlignmentOverhead(
+        selectDenseDAStrategy<FloatT>(n_spins, num_reads, num_sweeps).total_pool_bytes,
+        kDenseDAAllocCount);
+    validateAvailableVram(pool_bytes, "dense DA mode (Philox)");
+    return pool_bytes;
+}
+
 }  // namespace digitalannealer

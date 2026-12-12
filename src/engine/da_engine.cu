@@ -70,13 +70,9 @@ void da_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* beta_schedule
     // ---- Device properties (cached — avoids repeated driver queries) ----
     const cudaDeviceProp& prop = getCachedDeviceProperties();
 
-    // ---- Memory strategy ----
-    MemoryConfig cfg = selectDenseDAStrategy<FloatT>(n_spins, num_reads, num_sweeps);
+    // ---- Memory strategy and VRAM pre-check (Philox-aware, no rng_states) ----
     const size_t required_pool_bytes =
-        addPoolAlignmentOverhead(cfg.total_pool_bytes, kDenseDAAllocCount);
-
-    // ---- VRAM pre-check (Philox-aware, no rng_states) ----
-    validateAvailableVram(required_pool_bytes, "dense DA mode (Philox)");
+        checkedDenseDAPoolBytes<FloatT>(n_spins, num_reads, num_sweeps);
 
     // ---- Create CUDA stream for pipelining (RAII — destroyed on scope exit) ----
     CudaStream stream;

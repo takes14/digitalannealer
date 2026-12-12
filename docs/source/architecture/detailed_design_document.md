@@ -84,7 +84,7 @@ Bindings export:
 - `da_sample_ising`, `da_sample_ising_sparse`,
 - `pt_sample_ising`, `pt_sample_ising_sparse`,
 - `pt_exchange_stats`, `pt_exchange_stats_sparse`,
-- `check_vram_dense_da` (dense DA estimator check only).
+- `check_vram_dense_da` (dense DA estimator check only; shares `checkedDenseDAPoolBytes` with `da_sample_gpu`).
 
 All heavy calls run under `py::gil_scoped_release`.
 

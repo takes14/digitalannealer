@@ -127,18 +127,18 @@ def pt_sample_ising_sparse(
 
 def check_vram_dense_da(
     n_spins: int,
-    n_replicas: int,
+    num_reads: int,
     num_sweeps: int,
     dtype: str = "float32",
 ) -> None:
     """Check if sufficient VRAM is available for dense DA mode.
 
-    Estimates the VRAM required for a dense Digital Annealer run and raises
-    an error if the current GPU cannot accommodate it.
+    Runs the same estimate and check as the dense DA engine, without the
+    host-side output arrays, and raises if the current GPU cannot accommodate it.
 
     Args:
         n_spins: Number of spin variables in the problem.
-        n_replicas: Number of independent reads (parallel runs).
+        num_reads: Number of independent reads (parallel runs).
         num_sweeps: Number of annealing sweeps per run.
         dtype: Floating-point dtype ("float32" or "float64").
 
