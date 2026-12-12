@@ -24,5 +24,5 @@ Example
 from digitalannealer.models.converters import ising_to_qubo, qubo_to_ising
 from digitalannealer.samplers import DASampler, PTDASampler
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = ["DASampler", "PTDASampler", "qubo_to_ising", "ising_to_qubo"]

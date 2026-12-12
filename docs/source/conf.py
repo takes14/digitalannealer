@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.abspath("../.."))
 project = "Digital Annealer"
 copyright = "2026, Takenori Sumi"
 author = "Takenori Sumi"
-release = "0.1.0"
+release = "0.2.0"
 
 # -- General configuration ---------------------------------------------------
 extensions = [
