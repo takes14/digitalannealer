@@ -139,8 +139,8 @@ class DASampler(BaseSampler):
                 graphs (limited by GPU memory and by fewer than 2**31 stored CSR
                 entries; each coupling is stored twice). If False (default), use
                 dense mode, which is faster for small or densely connected problems.
-            dtype: Data type for computation. Currently only np.float32 is supported;
-                specifying other dtypes raises ValueError.
+            dtype: Data type for computation: np.float32 (default) or np.float64;
+                other dtypes raise ValueError.
             **kwargs: Additional parameters. Unknown keys are ignored with a warning
                 for forward compatibility.
 

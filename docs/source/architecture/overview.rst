@@ -25,17 +25,21 @@ The system follows a **Core Engine + Python Binding** split:
 Execution Model
 ---------------
 
-The host builds a ``(beta, duration)`` schedule once per ``sample_ising``
+The host builds a geometric ``beta`` schedule once per ``sample_ising``
 call, uploads it to VRAM, and launches a **single monolithic kernel** for
 the full ``num_sweeps`` loop.  There are no per-sweep kernel launches from
-Python.
+Python.  Parallel Tempering is orchestrated by the C++ engine instead (see
+below).
 
 Parallel Tempering
 ------------------
 
 Parallel Tempering runs multiple replicas at different inverse temperatures.
 Replica exchange uses **zero-copy swaps** via an index map — spin buffers
-are never moved.  Exchange logic stays entirely inside the GPU kernel.
+are never moved.  Exchange decisions are made on the GPU: dense PT with
+register-resident sizes runs every sweep and exchange step in one cooperative
+launch, and other paths launch one DA update plus one exchange kernel per
+``exchange_interval`` sweeps from the C++ engine.
 
 Dense vs Sparse Kernels
 -----------------------
