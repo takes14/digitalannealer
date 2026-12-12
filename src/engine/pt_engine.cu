@@ -110,6 +110,51 @@ static void copyAcceptanceRates(const int* d_attempt_counts, const int* d_accept
 }
 
 // =============================================================================
+// Device-resident models
+// =============================================================================
+
+/// Pool size of a device model, checked against the free VRAM.
+static size_t checkedModelPoolBytes(size_t model_bytes, size_t alloc_count, const char* label) {
+    const size_t pool_bytes = addPoolAlignmentOverhead(model_bytes, alloc_count);
+    validateAvailableVram(pool_bytes, label);
+    return pool_bytes;
+}
+
+template <typename FloatT>
+PtDenseModel<FloatT>::PtDenseModel(const FloatT* h, const FloatT* J, int n_spins)
+    : n_spins_(n_spins),
+      pool_(checkedModelPoolBytes(denseModelVramBytes<FloatT>(n_spins), kDensePTModelAllocCount,
+                                  "dense PT model")),
+      d_h_(pool_.allocate<FloatT>(n_spins)),
+      d_J_(pool_.allocate<FloatT>(static_cast<size_t>(n_spins) * n_spins)) {
+    CUDA_CHECK(cudaMemcpy(d_h_, h, n_spins * sizeof(FloatT), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_J_, J, static_cast<size_t>(n_spins) * n_spins * sizeof(FloatT),
+                          cudaMemcpyHostToDevice));
+}
+
+template <typename FloatT>
+PtSparseModel<FloatT>::PtSparseModel(const FloatT* h, const int* row_offsets,
+                                     const int* col_indices, const FloatT* values, int n_spins,
+                                     int nnz)
+    : n_spins_(n_spins),
+      nnz_(nnz),
+      pool_(checkedModelPoolBytes(sparseModelVramBytes<FloatT>(n_spins, nnz),
+                                  kSparsePTModelAllocCount, "sparse PT model")),
+      d_h_(pool_.allocate<FloatT>(n_spins)),
+      d_row_offsets_(pool_.allocate<int>(static_cast<size_t>(n_spins) + 1)),
+      d_col_indices_(pool_.allocate<int>(nnz)),
+      d_values_(pool_.allocate<FloatT>(nnz)) {
+    CUDA_CHECK(cudaMemcpy(d_h_, h, n_spins * sizeof(FloatT), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_row_offsets_, row_offsets,
+                          (static_cast<size_t>(n_spins) + 1) * sizeof(int),
+                          cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_col_indices_, col_indices, static_cast<size_t>(nnz) * sizeof(int),
+                          cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_values_, values, static_cast<size_t>(nnz) * sizeof(FloatT),
+                          cudaMemcpyHostToDevice));
+}
+
+// =============================================================================
 // Dense PT runner (sampling and exchange statistics)
 // =============================================================================
 
@@ -134,11 +179,14 @@ static void copyAcceptanceRates(const int* d_attempt_counts, const int* d_accept
  * replica; statistics mode counts attempts/accepts after a warmup.
  */
 template <typename FloatT>
-static void runDensePT(const FloatT* h, const FloatT* J, const FloatT* betas, int n_spins,
-                       int num_replicas, int num_sweeps, int num_reads, int exchange_interval,
-                       FloatT offset_delta, int64_t seed, int8_t* out_samples, FloatT* out_energies,
+static void runDensePT(const PtDenseModel<FloatT>& model, const FloatT* betas, int num_replicas,
+                       int num_sweeps, int num_reads, int exchange_interval, FloatT offset_delta,
+                       int64_t seed, int8_t* out_samples, FloatT* out_energies,
                        FloatT* out_acceptance, const PtRunOptions& options) {
     const bool collect_stats = (out_acceptance != nullptr);
+    const int n_spins = model.n_spins();
+    const FloatT* d_h = model.h();
+    const FloatT* d_J = model.J();
     const int R = num_replicas;
     const int num_pairs = std::max(0, R - 1);
     const cudaDeviceProp& prop = getCachedDeviceProperties();
@@ -159,12 +207,14 @@ static void runDensePT(const FloatT* h, const FloatT* J, const FloatT* betas, in
             "device");
     }
 
-    // ---- Memory: fixed model buffers + per-read replica state ----
-    const size_t fixed_bytes = estimateVramDensePT<FloatT>(n_spins, R, exchange_interval, 0);
+    // ---- Memory: fixed run buffers + per-read replica state (model is resident) ----
+    const size_t shared_bytes = estimateVramDensePT<FloatT>(n_spins, R, exchange_interval, 0);
+    const size_t fixed_bytes = shared_bytes - denseModelVramBytes<FloatT>(n_spins);
     const size_t per_read_bytes =
-        estimateVramDensePT<FloatT>(n_spins, R, exchange_interval, 1) - fixed_bytes;
+        estimateVramDensePT<FloatT>(n_spins, R, exchange_interval, 1) - shared_bytes;
     const size_t stats_bytes = collect_stats ? 2 * static_cast<size_t>(num_pairs) * sizeof(int) : 0;
-    const size_t alloc_count = collect_stats ? kDensePTStatsAllocCount : kDensePTAllocCount;
+    const size_t alloc_count =
+        (collect_stats ? kDensePTStatsAllocCount : kDensePTAllocCount) - kDensePTModelAllocCount;
     validateAvailableVram(
         addPoolAlignmentOverhead(fixed_bytes + stats_bytes + per_read_bytes, alloc_count),
         collect_stats ? "dense PT exchange stats" : "dense PT mode (Philox)");
@@ -186,8 +236,6 @@ static void runDensePT(const FloatT* h, const FloatT* J, const FloatT* betas, in
         fixed_bytes + stats_bytes + per_read_bytes * static_cast<size_t>(batch), alloc_count));
 
     const size_t slots = static_cast<size_t>(batch) * R;
-    FloatT* d_h = pool.allocate<FloatT>(n_spins);
-    FloatT* d_J = pool.allocate<FloatT>(static_cast<size_t>(n_spins) * n_spins);
     FloatT* d_betas = pool.allocate<FloatT>(R);
     FloatT* d_pt_schedule = pool.allocate<FloatT>(static_cast<size_t>(R) * exchange_interval);
     int8_t* d_spins = pool.allocate<int8_t>(slots * n_spins);
@@ -204,10 +252,7 @@ static void runDensePT(const FloatT* h, const FloatT* J, const FloatT* betas, in
 
     CudaStream stream;
 
-    // ---- Model upload ----
-    CUDA_CHECK(cudaMemcpyAsync(d_h, h, n_spins * sizeof(FloatT), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_J, J, static_cast<size_t>(n_spins) * n_spins * sizeof(FloatT),
-                               cudaMemcpyHostToDevice, stream));
+    // ---- Run inputs ----
     CUDA_CHECK(cudaMemcpyAsync(d_betas, betas, R * sizeof(FloatT), cudaMemcpyHostToDevice, stream));
     if (collect_stats) {
         CUDA_CHECK(cudaMemsetAsync(d_attempt_counts, 0, num_pairs * sizeof(int), stream));
@@ -343,7 +388,248 @@ static void runDensePT(const FloatT* h, const FloatT* J, const FloatT* betas, in
 }
 
 // =============================================================================
-// Dense PT public API
+// Sparse PT runner (sampling and exchange statistics)
+// =============================================================================
+
+/**
+ * @brief Run sparse PT reads one at a time and return samples or exchange stats.
+ *
+ * Same exchange protocol as runDensePT with CSR J and the sparse update kernel
+ * (launchSparseUpdate).  Spins and ΔE stay in global memory, so the problem
+ * size is bounded only by VRAM.  Exactly one of (@p out_samples,
+ * @p out_energies) and @p out_acceptance is used: sampling recomputes final
+ * energies and copies each read's lowest-energy replica; statistics mode
+ * counts attempts/accepts after a warmup.
+ */
+template <typename FloatT>
+static void runSparsePT(const PtSparseModel<FloatT>& model, const FloatT* betas, int num_replicas,
+                        int num_sweeps, int num_reads, int exchange_interval, FloatT offset_delta,
+                        int64_t seed, int8_t* out_samples, FloatT* out_energies,
+                        FloatT* out_acceptance) {
+    const bool collect_stats = (out_acceptance != nullptr);
+    const int n_spins = model.n_spins();
+    const int nnz = model.nnz();
+    const int num_pairs = std::max(0, num_replicas - 1);
+    const cudaDeviceProp& prop = getCachedDeviceProperties();
+
+    // ---- Memory: replica state only (model is resident) ----
+    const size_t run_bytes =
+        estimateVramSparsePT<FloatT>(n_spins, nnz, num_replicas, exchange_interval) -
+        sparseModelVramBytes<FloatT>(n_spins, nnz);
+    const size_t stats_bytes = collect_stats ? 2 * static_cast<size_t>(num_pairs) * sizeof(int) : 0;
+    const size_t alloc_count =
+        (collect_stats ? kSparsePTStatsAllocCount : kSparsePTAllocCount) - kSparsePTModelAllocCount;
+    const size_t required_pool_bytes =
+        addPoolAlignmentOverhead(run_bytes + stats_bytes, alloc_count);
+    validateAvailableVram(required_pool_bytes,
+                          collect_stats ? "sparse PT exchange stats" : "sparse PT mode (Philox)");
+
+    DeviceMemoryPool pool(required_pool_bytes);
+
+    FloatT* d_betas_dev = pool.allocate<FloatT>(num_replicas);
+    int8_t* d_spins = pool.allocate<int8_t>(static_cast<size_t>(num_replicas) * n_spins);
+    FloatT* d_delta_e = pool.allocate<FloatT>(static_cast<size_t>(num_replicas) * n_spins);
+    FloatT* d_energies = pool.allocate<FloatT>(num_replicas);
+    int* d_replica_map = pool.allocate<int>(num_replicas);
+    curandState* d_exchange_rng = pool.allocate<curandState>(num_replicas);
+    FloatT* d_pt_schedule =
+        pool.allocate<FloatT>(static_cast<size_t>(num_replicas) * exchange_interval);
+    FloatT* d_offsets = pool.allocate<FloatT>(num_replicas);  // persistent dynamic offset
+    int* d_attempt_counts = collect_stats ? pool.allocate<int>(num_pairs) : nullptr;
+    int* d_accept_counts = collect_stats ? pool.allocate<int>(num_pairs) : nullptr;
+
+    CudaStream stream;
+
+    CUDA_CHECK(cudaMemcpyAsync(d_betas_dev, betas, num_replicas * sizeof(FloatT),
+                               cudaMemcpyHostToDevice, stream));
+    if (collect_stats) {
+        CUDA_CHECK(cudaMemsetAsync(d_attempt_counts, 0, num_pairs * sizeof(int), stream));
+        CUDA_CHECK(cudaMemsetAsync(d_accept_counts, 0, num_pairs * sizeof(int), stream));
+    }
+
+    const int threads_for_sparse = choose_threads_for_spin_kernels(prop, n_spins);
+    const int update_threads = sparseUpdateThreads(prop, n_spins);
+    const int threads_for_energy =
+        select_power_of_two_threads(n_spins, choose_threads_for_1d(prop, 256));
+    const int threads_for_replica_kernels = choose_threads_for_1d(prop, 256);
+    const int grid_size_replicas =
+        (num_replicas + threads_for_replica_kernels - 1) / threads_for_replica_kernels;
+
+    // Statistics skip a bounded initial burn-in of exchange steps.
+    const int warmup_exchange_cycles =
+        collect_stats ? computeAdaptWarmupExchangeCycles(num_sweeps, exchange_interval) : 0;
+
+    // Update arguments fixed for the whole run; each round sets its length,
+    // the read's seed and the sweep offset.
+    SparseUpdateParams<FloatT> update;
+    update.spins = d_spins;
+    update.delta_e = d_delta_e;
+    update.row_offsets = model.row_offsets();
+    update.col_indices = model.col_indices();
+    update.values = model.values();
+    update.betas = d_pt_schedule;
+    update.offset_delta = offset_delta;
+    update.n_spins = n_spins;
+    update.per_replica_schedule = true;
+    update.replica_map = d_replica_map;
+    update.energies = d_energies;
+    update.offsets = d_offsets;
+
+    std::vector<FloatT> h_energies(num_replicas);
+    // Round length the device schedule is currently laid out for (0 = not uploaded).
+    int schedule_sweeps = 0;
+    for (int read = 0; read < num_reads; read++) {
+        uint64_t actual_seed = generate_pt_actual_seed(seed, read);
+        uint64_t exchange_seed = generate_pt_exchange_seed(seed, read);
+
+        initRngStates<<<grid_size_replicas, threads_for_replica_kernels, 0, stream>>>(
+            d_exchange_rng, num_replicas, exchange_seed);
+        CUDA_CHECK_LAST_ERROR();
+
+        launchInitReplicaMap(d_replica_map, num_replicas, /*num_batches=*/1, stream);
+
+        initSpinsKernel<<<num_replicas, threads_for_sparse, 0, stream>>>(d_spins, n_spins,
+                                                                         num_replicas, actual_seed);
+        CUDA_CHECK_LAST_ERROR();
+
+        computeInitialDeltaESparseKernel<FloatT><<<num_replicas, threads_for_sparse, 0, stream>>>(
+            d_spins, model.h(), model.row_offsets(), model.col_indices(), model.values(), d_delta_e,
+            n_spins, num_replicas);
+        CUDA_CHECK_LAST_ERROR();
+
+        // Initial energies (one-time — tracked incrementally from here on)
+        computeEnergySparseKernel<FloatT>
+            <<<num_replicas, threads_for_energy, threads_for_energy * sizeof(FloatT), stream>>>(
+                d_spins, model.h(), model.row_offsets(), model.col_indices(), model.values(),
+                d_energies, n_spins, num_replicas);
+        CUDA_CHECK_LAST_ERROR();
+
+        // Zero-init persistent dynamic offsets for this read
+        CUDA_CHECK(cudaMemsetAsync(d_offsets, 0, num_replicas * sizeof(FloatT), stream));
+
+        int sweeps_done = 0;
+        int exchange_cycles = 0;
+        while (sweeps_done < num_sweeps) {
+            const int sweeps_this_round = std::min(exchange_interval, num_sweeps - sweeps_done);
+
+            if (sweeps_this_round != schedule_sweeps) {
+                uploadConstantBetaSchedule(d_pt_schedule, betas, num_replicas, sweeps_this_round,
+                                           stream);
+                schedule_sweeps = sweeps_this_round;
+            }
+
+            update.num_sweeps = sweeps_this_round;
+            update.rng_seed = actual_seed;
+            update.sweep_offset = static_cast<unsigned int>(sweeps_done);
+            launchSparseUpdate<FloatT>(update, num_replicas, update_threads, stream);
+
+            sweeps_done += sweeps_this_round;
+
+            // Replica exchanges (energies already up-to-date via incremental tracking)
+            if (sweeps_done < num_sweeps) {
+                exchange_cycles++;
+                const bool counted = collect_stats && exchange_cycles > warmup_exchange_cycles;
+                launchPtExchangeRound<FloatT>(d_replica_map, d_energies, d_betas_dev,
+                                              d_exchange_rng, num_replicas, /*num_batches=*/1,
+                                              stream, counted ? d_attempt_counts : nullptr,
+                                              counted ? d_accept_counts : nullptr);
+            }
+        }
+
+        if (collect_stats)
+            continue;
+
+        // ---- End-of-run: best replica of the read ----
+        // Recompute energies from the final spins (see runDensePT).
+        computeEnergySparseKernel<FloatT>
+            <<<num_replicas, threads_for_energy, threads_for_energy * sizeof(FloatT), stream>>>(
+                d_spins, model.h(), model.row_offsets(), model.col_indices(), model.values(),
+                d_energies, n_spins, num_replicas);
+        CUDA_CHECK_LAST_ERROR();
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpy(h_energies.data(), d_energies, num_replicas * sizeof(FloatT),
+                              cudaMemcpyDeviceToHost));
+        int best_replica = 0;
+        FloatT best_energy = h_energies[0];
+        for (int r = 1; r < num_replicas; r++) {
+            if (h_energies[r] < best_energy) {
+                best_energy = h_energies[r];
+                best_replica = r;
+            }
+        }
+        CUDA_CHECK(cudaMemcpy(out_samples + static_cast<size_t>(read) * n_spins,
+                              d_spins + static_cast<size_t>(best_replica) * n_spins,
+                              n_spins * sizeof(int8_t), cudaMemcpyDeviceToHost));
+        out_energies[read] = best_energy;
+    }
+
+    if (collect_stats) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        copyAcceptanceRates(d_attempt_counts, d_accept_counts, num_pairs, out_acceptance);
+    }
+    // Pool and stream destructors free all device memory (RAII).
+}
+
+// =============================================================================
+// Public API: device-resident models
+// =============================================================================
+
+/**
+ * @brief Run Parallel Tempering Digital Annealer sampling on a dense device model.
+ *
+ * For each read, all replicas are initialized with independent random spin
+ * configurations, then swept concurrently.  Every @p exchange_interval sweeps,
+ * replica exchange is attempted between adjacent temperature pairs using the
+ * Metropolis criterion.  The lowest-energy final replica of each read is
+ * returned.  Reads run in batches (see runDensePT).
+ *
+ * @throws std::runtime_error if VRAM is insufficient.
+ */
+template <typename FloatT>
+void pt_sample_gpu(const PtDenseModel<FloatT>& model, const FloatT* betas, int num_replicas,
+                   int num_sweeps, int num_reads, int exchange_interval, FloatT offset_delta,
+                   int64_t seed, int8_t* out_samples, FloatT* out_energies) {
+    runDensePT<FloatT>(model, betas, num_replicas, num_sweeps, num_reads, exchange_interval,
+                       offset_delta, seed, out_samples, out_energies,
+                       /*out_acceptance=*/nullptr, PtRunOptions{});
+}
+
+/**
+ * @brief Run short PT rounds on a dense device model and return per-pair
+ *        exchange acceptance rates (counted after a bounded warmup).
+ */
+template <typename FloatT>
+void pt_exchange_stats_gpu(const PtDenseModel<FloatT>& model, const FloatT* betas, int num_replicas,
+                           int num_sweeps, int num_reads, int exchange_interval,
+                           FloatT offset_delta, int64_t seed, FloatT* out_acceptance) {
+    runDensePT<FloatT>(model, betas, num_replicas, num_sweeps, num_reads, exchange_interval,
+                       offset_delta, seed, /*out_samples=*/nullptr, /*out_energies=*/nullptr,
+                       out_acceptance, PtRunOptions{});
+}
+
+/// Sparse counterpart of pt_sample_gpu (one read at a time, see runSparsePT).
+template <typename FloatT>
+void pt_sample_sparse_gpu(const PtSparseModel<FloatT>& model, const FloatT* betas, int num_replicas,
+                          int num_sweeps, int num_reads, int exchange_interval, FloatT offset_delta,
+                          int64_t seed, int8_t* out_samples, FloatT* out_energies) {
+    runSparsePT<FloatT>(model, betas, num_replicas, num_sweeps, num_reads, exchange_interval,
+                        offset_delta, seed, out_samples, out_energies,
+                        /*out_acceptance=*/nullptr);
+}
+
+/// Sparse counterpart of pt_exchange_stats_gpu.
+template <typename FloatT>
+void pt_exchange_stats_sparse_gpu(const PtSparseModel<FloatT>& model, const FloatT* betas,
+                                  int num_replicas, int num_sweeps, int num_reads,
+                                  int exchange_interval, FloatT offset_delta, int64_t seed,
+                                  FloatT* out_acceptance) {
+    runSparsePT<FloatT>(model, betas, num_replicas, num_sweeps, num_reads, exchange_interval,
+                        offset_delta, seed, /*out_samples=*/nullptr, /*out_energies=*/nullptr,
+                        out_acceptance);
+}
+
+// =============================================================================
+// Public API: host inputs (upload a model for this call only)
 // =============================================================================
 
 namespace detail {
@@ -353,7 +639,8 @@ void pt_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_
                    int num_replicas, int num_sweeps, int num_reads, int exchange_interval,
                    FloatT offset_delta, int64_t seed, int8_t* out_samples, FloatT* out_energies,
                    const PtRunOptions& options) {
-    runDensePT<FloatT>(h, J, betas, n_spins, num_replicas, num_sweeps, num_reads, exchange_interval,
+    const PtDenseModel<FloatT> model(h, J, n_spins);
+    runDensePT<FloatT>(model, betas, num_replicas, num_sweeps, num_reads, exchange_interval,
                        offset_delta, seed, out_samples, out_energies,
                        /*out_acceptance=*/nullptr, options);
 }
@@ -363,7 +650,8 @@ void pt_exchange_stats_gpu(const FloatT* h, const FloatT* J, const FloatT* betas
                            int num_replicas, int num_sweeps, int num_reads, int exchange_interval,
                            FloatT offset_delta, int64_t seed, FloatT* out_acceptance,
                            const PtRunOptions& options) {
-    runDensePT<FloatT>(h, J, betas, n_spins, num_replicas, num_sweeps, num_reads, exchange_interval,
+    const PtDenseModel<FloatT> model(h, J, n_spins);
+    runDensePT<FloatT>(model, betas, num_replicas, num_sweeps, num_reads, exchange_interval,
                        offset_delta, seed, /*out_samples=*/nullptr,
                        /*out_energies=*/nullptr, out_acceptance, options);
 }
@@ -371,13 +659,9 @@ void pt_exchange_stats_gpu(const FloatT* h, const FloatT* J, const FloatT* betas
 }  // namespace detail
 
 /**
- * @brief Run Parallel Tempering Digital Annealer sampling on GPU (dense mode).
+ * @brief Run Parallel Tempering DA sampling on GPU (dense mode, host inputs).
  *
- * For each read, all replicas are initialized with independent random spin
- * configurations, then swept concurrently.  Every @p exchange_interval sweeps,
- * replica exchange is attempted between adjacent temperature pairs using the
- * Metropolis criterion.  The lowest-energy final replica of each read is
- * returned.  Reads run in batches (see runDensePT).
+ * Uploads a PtDenseModel for this call and runs pt_sample_gpu on it.
  *
  * @tparam FloatT            float or double
  * @param h                  Linear biases [n_spins].
@@ -404,15 +688,7 @@ void pt_sample_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_
                                   PtRunOptions{});
 }
 
-/**
- * @brief Run short PT rounds on GPU and return per-pair exchange acceptance rates.
- *
- * Used during beta adaptation: runs the full dense PT pipeline for
- * @p num_reads reads (batched like pt_sample_gpu) and counts exchange
- * attempts/accepts after a bounded warmup.
- *
- * @param out_acceptance    Output acceptance rates [num_replicas-1].
- */
+/// pt_exchange_stats_gpu on host inputs (uploads a model for this call).
 template <typename FloatT>
 void pt_exchange_stats_gpu(const FloatT* h, const FloatT* J, const FloatT* betas, int n_spins,
                            int num_replicas, int num_sweeps, int num_reads, int exchange_interval,
@@ -422,343 +698,51 @@ void pt_exchange_stats_gpu(const FloatT* h, const FloatT* J, const FloatT* betas
                                           PtRunOptions{});
 }
 
-// =============================================================================
-// GPU-based exchange statistics collection (sparse)
-// =============================================================================
-
-/**
- * @brief Run short PT rounds on GPU (sparse CSR) and return per-pair exchange acceptance rates.
- */
-template <typename FloatT>
-void pt_exchange_stats_sparse_gpu(const FloatT* h, const int* row_offsets, const int* col_indices,
-                                  const FloatT* values, const FloatT* betas, int n_spins, int nnz,
-                                  int num_replicas, int num_sweeps, int num_reads,
-                                  int exchange_interval, FloatT offset_delta, int64_t seed,
-                                  FloatT* out_acceptance) {
-    const cudaDeviceProp& prop = getCachedDeviceProperties();
-    const int num_pairs = num_replicas - 1;
-
-    const size_t base_bytes =
-        estimateVramSparsePT<FloatT>(n_spins, nnz, num_replicas, exchange_interval);
-    const size_t stats_bytes = 2 * static_cast<size_t>(num_pairs) * sizeof(int);
-    const size_t required_pool_bytes =
-        addPoolAlignmentOverhead(base_bytes + stats_bytes, kSparsePTStatsAllocCount);
-
-    // VRAM pre-check (mirrors pt_sample_sparse_gpu behavior)
-    validateAvailableVram(required_pool_bytes, "sparse PT exchange stats");
-
-    DeviceMemoryPool pool(required_pool_bytes);
-
-    FloatT* d_h = pool.allocate<FloatT>(n_spins);
-    int* d_row_offsets = pool.allocate<int>(n_spins + 1);
-    int* d_col_indices = pool.allocate<int>(nnz);
-    FloatT* d_values = pool.allocate<FloatT>(nnz);
-    FloatT* d_betas_dev = pool.allocate<FloatT>(num_replicas);
-    int8_t* d_spins = pool.allocate<int8_t>(static_cast<size_t>(num_replicas) * n_spins);
-    FloatT* d_delta_e = pool.allocate<FloatT>(static_cast<size_t>(num_replicas) * n_spins);
-    FloatT* d_energies = pool.allocate<FloatT>(num_replicas);
-    int* d_replica_map = pool.allocate<int>(num_replicas);
-    curandState* d_exchange_rng = pool.allocate<curandState>(num_replicas);
-    FloatT* d_pt_schedule =
-        pool.allocate<FloatT>(static_cast<size_t>(num_replicas) * exchange_interval);
-    FloatT* d_offsets = pool.allocate<FloatT>(num_replicas);
-    int* d_attempt_counts = pool.allocate<int>(num_pairs);
-    int* d_accept_counts = pool.allocate<int>(num_pairs);
-
-    CudaStream stream;
-
-    CUDA_CHECK(cudaMemcpyAsync(d_h, h, n_spins * sizeof(FloatT), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_row_offsets, row_offsets, (n_spins + 1) * sizeof(int),
-                               cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_col_indices, col_indices, nnz * sizeof(int),
-                               cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(
-        cudaMemcpyAsync(d_values, values, nnz * sizeof(FloatT), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_betas_dev, betas, num_replicas * sizeof(FloatT),
-                               cudaMemcpyHostToDevice, stream));
-
-    CUDA_CHECK(cudaMemsetAsync(d_attempt_counts, 0, num_pairs * sizeof(int), stream));
-    CUDA_CHECK(cudaMemsetAsync(d_accept_counts, 0, num_pairs * sizeof(int), stream));
-
-    const int threads_for_sparse = choose_threads_for_spin_kernels(prop, n_spins);
-    const int update_threads = sparseUpdateThreads(prop, n_spins);
-    const int threads_for_energy =
-        select_power_of_two_threads(n_spins, choose_threads_for_1d(prop, 256));
-    const int threads_for_replica_kernels = choose_threads_for_1d(prop, 256);
-    const int grid_size_replicas =
-        (num_replicas + threads_for_replica_kernels - 1) / threads_for_replica_kernels;
-
-    // Warmup: skip a bounded initial burn-in before counting exchange stats.
-    const int warmup_exchange_cycles =
-        computeAdaptWarmupExchangeCycles(num_sweeps, exchange_interval);
-
-    // Update arguments fixed for the whole run; each round sets its length,
-    // the read's seed and the sweep offset.
-    SparseUpdateParams<FloatT> update;
-    update.spins = d_spins;
-    update.delta_e = d_delta_e;
-    update.row_offsets = d_row_offsets;
-    update.col_indices = d_col_indices;
-    update.values = d_values;
-    update.betas = d_pt_schedule;
-    update.offset_delta = offset_delta;
-    update.n_spins = n_spins;
-    update.per_replica_schedule = true;
-    update.replica_map = d_replica_map;
-    update.energies = d_energies;
-    update.offsets = d_offsets;
-
-    // Round length the device schedule is currently laid out for (0 = not uploaded).
-    int schedule_sweeps = 0;
-    for (int read = 0; read < num_reads; read++) {
-        uint64_t actual_seed = generate_pt_actual_seed(seed, read);
-        uint64_t exchange_seed = generate_pt_exchange_seed(seed, read);
-
-        initRngStates<<<grid_size_replicas, threads_for_replica_kernels, 0, stream>>>(
-            d_exchange_rng, num_replicas, exchange_seed);
-        CUDA_CHECK_LAST_ERROR();
-
-        launchInitReplicaMap(d_replica_map, num_replicas, /*num_batches=*/1, stream);
-
-        initSpinsKernel<<<num_replicas, threads_for_sparse, 0, stream>>>(d_spins, n_spins,
-                                                                         num_replicas, actual_seed);
-        CUDA_CHECK_LAST_ERROR();
-
-        computeInitialDeltaESparseKernel<FloatT><<<num_replicas, threads_for_sparse, 0, stream>>>(
-            d_spins, d_h, d_row_offsets, d_col_indices, d_values, d_delta_e, n_spins, num_replicas);
-        CUDA_CHECK_LAST_ERROR();
-
-        computeEnergySparseKernel<FloatT>
-            <<<num_replicas, threads_for_energy, threads_for_energy * sizeof(FloatT), stream>>>(
-                d_spins, d_h, d_row_offsets, d_col_indices, d_values, d_energies, n_spins,
-                num_replicas);
-        CUDA_CHECK_LAST_ERROR();
-
-        CUDA_CHECK(cudaMemsetAsync(d_offsets, 0, num_replicas * sizeof(FloatT), stream));
-
-        int sweeps_done = 0;
-        int exchange_cycles = 0;
-        while (sweeps_done < num_sweeps) {
-            const int sweeps_this_round = std::min(exchange_interval, num_sweeps - sweeps_done);
-
-            if (sweeps_this_round != schedule_sweeps) {
-                uploadConstantBetaSchedule(d_pt_schedule, betas, num_replicas, sweeps_this_round,
-                                           stream);
-                schedule_sweeps = sweeps_this_round;
-            }
-
-            update.num_sweeps = sweeps_this_round;
-            update.rng_seed = actual_seed;
-            update.sweep_offset = static_cast<unsigned int>(sweeps_done);
-            launchSparseUpdate<FloatT>(update, num_replicas, update_threads, stream);
-
-            sweeps_done += sweeps_this_round;
-
-            if (sweeps_done < num_sweeps) {
-                exchange_cycles++;
-                const bool past_warmup = (exchange_cycles > warmup_exchange_cycles);
-                launchPtExchangeRound<FloatT>(d_replica_map, d_energies, d_betas_dev,
-                                              d_exchange_rng, num_replicas, /*num_batches=*/1,
-                                              stream, past_warmup ? d_attempt_counts : nullptr,
-                                              past_warmup ? d_accept_counts : nullptr);
-            }
-        }
-    }
-
-    // Copy stats to host and compute acceptance rates
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    copyAcceptanceRates(d_attempt_counts, d_accept_counts, num_pairs, out_acceptance);
-}
-
-// =============================================================================
-// Sparse PT implementation
-// =============================================================================
-
-/**
- * @brief Run Parallel Tempering Digital Annealer sampling on GPU (sparse CSR mode).
- *
- * Same exchange protocol as pt_sample_gpu (dense), one read at a time, with
- * CSR input for J and the sparse update kernel (launchSparseUpdate).  Spins and
- * ΔE stay in global memory, so the problem size is bounded only by VRAM.
- *
- * @tparam FloatT            float or double
- * @param h                  Linear biases [n_spins].
- * @param row_offsets        CSR row pointers [n_spins + 1].
- * @param col_indices        CSR column indices [nnz].
- * @param values             CSR non-zero coupling values [nnz].
- * @param betas              Per-replica inverse temperatures [num_replicas].
- * @param n_spins            Number of spin variables.
- * @param nnz                Number of non-zero entries in the interaction matrix.
- * @param num_replicas       Number of temperature replicas.
- * @param num_sweeps         Total number of annealing sweeps.
- * @param num_reads          Number of independent PT runs.
- * @param exchange_interval  Sweeps between replica exchange attempts.
- * @param offset_delta       Dynamic offset increment on rejection.
- * @param seed               Random seed (-1 for time-based entropy).
- * @param out_samples        Output spin configurations [num_reads × n_spins].
- * @param out_energies       Output energies [num_reads].
- *
- * @throws std::runtime_error if VRAM is insufficient.
- */
+/// pt_sample_sparse_gpu on host inputs (uploads a model for this call).
 template <typename FloatT>
 void pt_sample_sparse_gpu(const FloatT* h, const int* row_offsets, const int* col_indices,
                           const FloatT* values, const FloatT* betas, int n_spins, int nnz,
                           int num_replicas, int num_sweeps, int num_reads, int exchange_interval,
                           FloatT offset_delta, int64_t seed, int8_t* out_samples,
                           FloatT* out_energies) {
-    const cudaDeviceProp& prop = getCachedDeviceProperties();
-    const size_t pool_bytes =
-        estimateVramSparsePT<FloatT>(n_spins, nnz, num_replicas, exchange_interval);
-    const size_t required_pool_bytes = addPoolAlignmentOverhead(pool_bytes, kSparsePTAllocCount);
+    const PtSparseModel<FloatT> model(h, row_offsets, col_indices, values, n_spins, nnz);
+    pt_sample_sparse_gpu<FloatT>(model, betas, num_replicas, num_sweeps, num_reads,
+                                 exchange_interval, offset_delta, seed, out_samples, out_energies);
+}
 
-    // VRAM check (Philox-aware)
-    validateAvailableVram(required_pool_bytes, "sparse PT mode (Philox)");
-
-    const int threads_for_sparse = choose_threads_for_spin_kernels(prop, n_spins);
-    const int update_threads = sparseUpdateThreads(prop, n_spins);
-    const int threads_for_energy =
-        select_power_of_two_threads(n_spins, choose_threads_for_1d(prop, 256));
-
-    // Pool allocation
-    DeviceMemoryPool pool(required_pool_bytes);
-
-    FloatT* d_h = pool.allocate<FloatT>(n_spins);
-    int* d_row_offsets = pool.allocate<int>(n_spins + 1);
-    int* d_col_indices = pool.allocate<int>(nnz);
-    FloatT* d_values = pool.allocate<FloatT>(nnz);
-    FloatT* d_betas_dev = pool.allocate<FloatT>(num_replicas);
-    int8_t* d_spins = pool.allocate<int8_t>(static_cast<size_t>(num_replicas) * n_spins);
-    FloatT* d_delta_e = pool.allocate<FloatT>(static_cast<size_t>(num_replicas) * n_spins);
-    FloatT* d_energies = pool.allocate<FloatT>(num_replicas);
-    int* d_replica_map = pool.allocate<int>(num_replicas);
-    curandState* d_exchange_rng = pool.allocate<curandState>(num_replicas);
-    FloatT* d_pt_schedule =
-        pool.allocate<FloatT>(static_cast<size_t>(num_replicas) * exchange_interval);
-    FloatT* d_offsets = pool.allocate<FloatT>(num_replicas);  // persistent dynamic offset
-
-    // ---- Create CUDA stream for pipelining (RAII) ----
-    CudaStream stream;
-
-    // Async copy model
-    CUDA_CHECK(cudaMemcpyAsync(d_h, h, n_spins * sizeof(FloatT), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_row_offsets, row_offsets, (n_spins + 1) * sizeof(int),
-                               cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_col_indices, col_indices, nnz * sizeof(int),
-                               cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(
-        cudaMemcpyAsync(d_values, values, nnz * sizeof(FloatT), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_betas_dev, betas, num_replicas * sizeof(FloatT),
-                               cudaMemcpyHostToDevice, stream));
-
-    // Kernel params
-    const int threads_for_replica_kernels = choose_threads_for_1d(prop, 256);
-    const int grid_size_replicas =
-        (num_replicas + threads_for_replica_kernels - 1) / threads_for_replica_kernels;
-
-    // Update arguments fixed for the whole run; each round sets its length,
-    // the read's seed and the sweep offset.
-    SparseUpdateParams<FloatT> update;
-    update.spins = d_spins;
-    update.delta_e = d_delta_e;
-    update.row_offsets = d_row_offsets;
-    update.col_indices = d_col_indices;
-    update.values = d_values;
-    update.betas = d_pt_schedule;
-    update.offset_delta = offset_delta;
-    update.n_spins = n_spins;
-    update.per_replica_schedule = true;
-    update.replica_map = d_replica_map;
-    update.energies = d_energies;
-    update.offsets = d_offsets;
-
-    // Round length the device schedule is currently laid out for (0 = not uploaded).
-    int schedule_sweeps = 0;
-    for (int read = 0; read < num_reads; read++) {
-        uint64_t actual_seed = generate_pt_actual_seed(seed, read);
-        uint64_t exchange_seed = generate_pt_exchange_seed(seed, read);
-
-        initRngStates<<<grid_size_replicas, threads_for_replica_kernels, 0, stream>>>(
-            d_exchange_rng, num_replicas, exchange_seed);
-        CUDA_CHECK_LAST_ERROR();
-
-        launchInitReplicaMap(d_replica_map, num_replicas, /*num_batches=*/1, stream);
-
-        initSpinsKernel<<<num_replicas, threads_for_sparse, 0, stream>>>(d_spins, n_spins,
-                                                                         num_replicas, actual_seed);
-        CUDA_CHECK_LAST_ERROR();
-
-        computeInitialDeltaESparseKernel<FloatT><<<num_replicas, threads_for_sparse, 0, stream>>>(
-            d_spins, d_h, d_row_offsets, d_col_indices, d_values, d_delta_e, n_spins, num_replicas);
-        CUDA_CHECK_LAST_ERROR();
-
-        // Compute initial energies (one-time — needed for incremental tracking)
-        computeEnergySparseKernel<FloatT>
-            <<<num_replicas, threads_for_energy, threads_for_energy * sizeof(FloatT), stream>>>(
-                d_spins, d_h, d_row_offsets, d_col_indices, d_values, d_energies, n_spins,
-                num_replicas);
-        CUDA_CHECK_LAST_ERROR();
-
-        // Zero-init persistent dynamic offsets for this read
-        CUDA_CHECK(cudaMemsetAsync(d_offsets, 0, num_replicas * sizeof(FloatT), stream));
-
-        int sweeps_done = 0;
-        while (sweeps_done < num_sweeps) {
-            const int sweeps_this_round = std::min(exchange_interval, num_sweeps - sweeps_done);
-
-            if (sweeps_this_round != schedule_sweeps) {
-                uploadConstantBetaSchedule(d_pt_schedule, betas, num_replicas, sweeps_this_round,
-                                           stream);
-                schedule_sweeps = sweeps_this_round;
-            }
-
-            update.num_sweeps = sweeps_this_round;
-            update.rng_seed = actual_seed;
-            update.sweep_offset = static_cast<unsigned int>(sweeps_done);
-            launchSparseUpdate<FloatT>(update, num_replicas, update_threads, stream);
-
-            sweeps_done += sweeps_this_round;
-
-            // Replica exchanges (energies already up-to-date via incremental tracking)
-            if (sweeps_done < num_sweeps) {
-                launchPtExchangeRound<FloatT>(d_replica_map, d_energies, d_betas_dev,
-                                              d_exchange_rng, num_replicas, /*num_batches=*/1,
-                                              stream);
-            }
-        }
-
-        // ---- End-of-run: find best solution across all replicas ----
-        // Recompute energies from the final spins (see pt_sample_gpu).
-        computeEnergySparseKernel<FloatT>
-            <<<num_replicas, threads_for_energy, threads_for_energy * sizeof(FloatT), stream>>>(
-                d_spins, d_h, d_row_offsets, d_col_indices, d_values, d_energies, n_spins,
-                num_replicas);
-        CUDA_CHECK_LAST_ERROR();
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        {
-            std::vector<FloatT> h_energies(num_replicas);
-            CUDA_CHECK(cudaMemcpy(h_energies.data(), d_energies, num_replicas * sizeof(FloatT),
-                                  cudaMemcpyDeviceToHost));
-            int best_replica = 0;
-            FloatT best_energy = h_energies[0];
-            for (int r = 1; r < num_replicas; r++) {
-                if (h_energies[r] < best_energy) {
-                    best_energy = h_energies[r];
-                    best_replica = r;
-                }
-            }
-            CUDA_CHECK(cudaMemcpy(out_samples + static_cast<size_t>(read) * n_spins,
-                                  d_spins + static_cast<size_t>(best_replica) * n_spins,
-                                  n_spins * sizeof(int8_t), cudaMemcpyDeviceToHost));
-            out_energies[read] = best_energy;
-        }
-    }
-
-    // Pool and stream destructors free all device memory (RAII).
+/// pt_exchange_stats_sparse_gpu on host inputs (uploads a model for this call).
+template <typename FloatT>
+void pt_exchange_stats_sparse_gpu(const FloatT* h, const int* row_offsets, const int* col_indices,
+                                  const FloatT* values, const FloatT* betas, int n_spins, int nnz,
+                                  int num_replicas, int num_sweeps, int num_reads,
+                                  int exchange_interval, FloatT offset_delta, int64_t seed,
+                                  FloatT* out_acceptance) {
+    const PtSparseModel<FloatT> model(h, row_offsets, col_indices, values, n_spins, nnz);
+    pt_exchange_stats_sparse_gpu<FloatT>(model, betas, num_replicas, num_sweeps, num_reads,
+                                         exchange_interval, offset_delta, seed, out_acceptance);
 }
 
 // =============================================================================
 // Explicit template instantiations
 // =============================================================================
+
+template class PtDenseModel<float>;
+template class PtDenseModel<double>;
+template class PtSparseModel<float>;
+template class PtSparseModel<double>;
+
+#define DA_INSTANTIATE_PT_MODEL_API(T)                                                           \
+    template void pt_sample_gpu<T>(const PtDenseModel<T>&, const T*, int, int, int, int, T,      \
+                                   int64_t, int8_t*, T*);                                        \
+    template void pt_exchange_stats_gpu<T>(const PtDenseModel<T>&, const T*, int, int, int, int, \
+                                           T, int64_t, T*);                                      \
+    template void pt_sample_sparse_gpu<T>(const PtSparseModel<T>&, const T*, int, int, int, int, \
+                                          T, int64_t, int8_t*, T*);                              \
+    template void pt_exchange_stats_sparse_gpu<T>(const PtSparseModel<T>&, const T*, int, int,   \
+                                                  int, int, T, int64_t, T*);
+DA_INSTANTIATE_PT_MODEL_API(float)
+DA_INSTANTIATE_PT_MODEL_API(double)
+#undef DA_INSTANTIATE_PT_MODEL_API
 
 template void pt_sample_gpu<float>(const float*, const float*, const float*, int, int, int, int,
                                    int, float, int64_t, int8_t*, float*);

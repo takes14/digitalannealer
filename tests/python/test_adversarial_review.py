@@ -330,8 +330,19 @@ class TestBindingCsrGate:
                 h, row_offsets, col_indices, values, betas, 1, 0.05, 42
             )
 
+    def test_pt_sparse_model_rejects_missing_reverse_edge(self):
+        """The resident PT model applies the same gate as the one-shot calls."""
+        import digitalannealer._core as _core
+
+        h = np.zeros(2, dtype=np.float32)
+        row_offsets = np.array([0, 1, 1], dtype=np.int32)
+        col_indices = np.array([1], dtype=np.int32)
+        values = np.array([-0.5], dtype=np.float32)
+        with pytest.raises(Exception, match="symmetric|reverse edge"):
+            _core.pt_sparse_model(h, row_offsets, col_indices, values)
+
     def test_check_csr_false_skips_structure_check(self):
-        """DASampler passes check_csr=False for CSR from normalize_ising_to_sparse,
+        """Samplers pass check_csr=False for CSR from normalize_ising_to_sparse,
         which already guarantees the contract; the flag must skip the O(nnz) check
         while still running the shape checks.  A reverse-edge value mismatch is
         used because it stays memory-safe on the GPU."""
@@ -346,6 +357,7 @@ class TestBindingCsrGate:
         _core.da_sample_ising_sparse(
             h, row_offsets, col_indices, values, betas, 1, 0.05, 42, check_csr=False
         )
+        _core.pt_sparse_model(h, row_offsets, col_indices, values, check_csr=False)
         with pytest.raises(Exception, match="row_offsets length"):
             _core.da_sample_ising_sparse(
                 h,

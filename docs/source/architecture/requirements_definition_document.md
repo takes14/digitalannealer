@@ -62,7 +62,7 @@ The primary execution path runs annealing and (for PT) replica exchange on GPU. 
 - **Rounds:** `adapt_rounds >= 1` when enabled.
 - **Adapt sweeps:** `adapt_sweeps` defaults to `min(num_sweeps, max(1000, n_spins*5))`.
 - **Stats source:**
-    - GPU stats via `_core.pt_exchange_stats` / `_core.pt_exchange_stats_sparse` when the extension import succeeds.
+    - GPU stats via `exchange_stats` of a model from `_core.pt_dense_model` / `_core.pt_sparse_model` when the extension import succeeds; the same model then runs the main sampling, so the problem is uploaded once.
     - CPU fallback stats only when the CUDA extension import is unavailable.
 - **Metadata:** `SampleSet.info` includes `betas`, `beta_adaptation_used`, and optional `beta_adaptation_history` when `log_adaptation=True`.
 
@@ -82,7 +82,7 @@ The primary execution path runs annealing and (for PT) replica exchange on GPU. 
 - **Sparse normalization (CSR):**
     - Produces symmetric CSR with no diagonal entries.
     - Python utility `validate_csr_structure` validates CSR invariants.
-    - Low-level `_core` bindings perform the same CSR structural validation and reject malformed CSR with clear exceptions. `DASampler` skips it (`check_csr=False`) because its CSR comes from the normalizer, which guarantees it.
+    - Low-level `_core` bindings perform the same CSR structural validation and reject malformed CSR with clear exceptions. Samplers skip it (`check_csr=False`) because their CSR comes from the normalizer, which guarantees it.
 - **Sparse mode behavior:**
     - `sparse=True` uses sparse GPU kernels when CUDA backend exists.
     - Sparse problem size is bounded only by VRAM; insufficient VRAM raises `RuntimeError` (no automatic dense GPU fallback).

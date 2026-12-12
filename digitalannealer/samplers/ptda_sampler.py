@@ -258,8 +258,10 @@ class PTDASampler(BaseSampler):
     ) -> dimod.SampleSet:
         """Run dense mode Parallel Tempering sampling with optional beta adaptation.
 
-        This method normalizes input to dense arrays, optionally adapts the beta
-        schedule using short pre-runs, then calls the CUDA PT backend.
+        This method normalizes input to dense arrays, uploads them to the GPU once,
+        optionally adapts the beta schedule using short pre-runs on that model, then
+        runs the main PT sampling on it. Falls back to the CPU implementation when
+        the CUDA extension is unavailable.
 
         Args:
             h: Linear biases (dict or array).
@@ -274,7 +276,7 @@ class PTDASampler(BaseSampler):
             adapt_rounds: Number of adaptation rounds.
             adapt_sweeps: Sweeps per adaptation round.
             log_adaptation: Whether to include adaptation history in results.
-            dtype: Data type for computation (must be float32).
+            dtype: Data type for computation.
 
         Returns:
             dimod.SampleSet with samples, energies, and PT-specific info.
@@ -286,55 +288,27 @@ class PTDASampler(BaseSampler):
         """
         h_dense, J_dense, var_labels = normalize_ising_to_dense(h, J)
         h_dense, J_dense = self._cast_arrays(dtype, h_dense, J_dense)
-        num_replicas = len(betas)
+        run_kwargs = {
+            "num_sweeps": num_sweeps,
+            "num_reads": num_reads,
+            "exchange_interval": exchange_interval,
+            "offset_delta": offset_delta,
+            "seed": seed,
+            "adapt_betas": adapt_betas,
+            "adapt_rounds": adapt_rounds,
+            "adapt_sweeps": adapt_sweeps,
+        }
 
-        adaptation_history: list[dict[str, Any]] = []
-        if adapt_betas and num_replicas > 2:
-            effective_adapt_sweeps = self._effective_adapt_sweeps(
-                adapt_sweeps=adapt_sweeps,
-                num_sweeps=num_sweeps,
-                n_spins=h_dense.shape[0],
-            )
-            betas, adaptation_history = self._adapt_beta_schedule(
-                h_dense,
-                J_dense,
-                betas,
-                adapt_rounds=max(adapt_rounds, 1),
-                adapt_sweeps=effective_adapt_sweeps,
-                exchange_interval=exchange_interval,
-                offset_delta=offset_delta,
-                seed=seed,
-            )
-
-        # Call C++ backend
         try:
-            from digitalannealer._core import pt_sample_ising
-
-            samples, energies = pt_sample_ising(
-                **self._build_backend_kwargs(
-                    dtype=dtype,
-                    seed=seed,
-                    scalar_kwargs={"offset_delta": offset_delta},
-                    h=h_dense,
-                    J=J_dense,
-                    betas=betas,
-                    num_sweeps=num_sweeps,
-                    num_reads=num_reads,
-                    exchange_interval=exchange_interval,
-                )
-            )
+            from digitalannealer._core import pt_dense_model
         except ImportError:
             # Fallback to CPU simulation for development/testing
-            samples, energies = self._sample_cpu(
-                h_dense,
-                J_dense,
-                betas,
-                num_sweeps,
-                num_reads,
-                exchange_interval,
-                offset_delta,
-                seed,
-                exchange_stats=None,
+            samples, energies, betas, adaptation_history = self._run_pt_cpu(
+                h_dense, J_dense, betas, **run_kwargs
+            )
+        else:
+            samples, energies, betas, adaptation_history = self._run_pt_gpu(
+                pt_dense_model(h_dense, J_dense), betas, dtype=dtype, **run_kwargs
             )
 
         return self._build_sample_set(
@@ -343,7 +317,7 @@ class PTDASampler(BaseSampler):
             var_labels,
             dtype,
             extra_info=self._pt_info(
-                betas, adapt_betas, num_replicas, log_adaptation, adaptation_history
+                betas, adapt_betas, len(betas), log_adaptation, adaptation_history
             ),
         )
 
@@ -365,9 +339,10 @@ class PTDASampler(BaseSampler):
     ) -> dimod.SampleSet:
         """Run sparse CSR mode Parallel Tempering sampling with optional beta adaptation.
 
-        This method normalizes input to CSR format, optionally adapts the beta schedule
-        using short sparse PT pre-runs, then calls the CUDA sparse PT backend.
-        All replica updates and exchange decisions are performed on the GPU.
+        This method normalizes input to CSR format, uploads it to the GPU once,
+        optionally adapts the beta schedule using short sparse PT pre-runs on that
+        model, then runs the main sparse PT sampling on it. All replica updates and
+        exchange decisions are performed on the GPU.
 
         Args:
             h: Linear biases (dict or array).
@@ -382,7 +357,7 @@ class PTDASampler(BaseSampler):
             adapt_rounds: Number of adaptation rounds.
             adapt_sweeps: Sweeps per adaptation round.
             log_adaptation: Whether to include adaptation history in results.
-            dtype: Data type for computation (must be float32).
+            dtype: Data type for computation.
 
         Returns:
             dimod.SampleSet with samples, energies, and PT-specific info.
@@ -390,60 +365,24 @@ class PTDASampler(BaseSampler):
         Notes:
             Spins and delta_E stay in GPU global memory; a flip updates only the CSR
             neighbors of the flipped spin, so the problem size is limited only by GPU
-            memory. Beta adaptation collects exchange statistics with the sparse GPU
-            path (CPU fallback only when the CUDA extension is unavailable).
+            memory. When the CUDA extension is unavailable, the whole run (adaptation
+            and sampling) falls back to the dense CPU implementation.
             Memory usage: O(nnz + n*num_replicas) for model and replica states.
         """
-        h_dense, row_offsets, col_indices, values, var_labels = (
-            normalize_ising_to_sparse(h, J)
-        )
-        h_dense, values = self._cast_arrays(dtype, h_dense, values)
-        row_offsets_int32 = row_offsets.astype(np.int32, copy=False)
-        col_indices_int32 = col_indices.astype(np.int32, copy=False)
-        num_replicas = len(betas)
+        run_kwargs = {
+            "num_sweeps": num_sweeps,
+            "num_reads": num_reads,
+            "exchange_interval": exchange_interval,
+            "offset_delta": offset_delta,
+            "seed": seed,
+            "adapt_betas": adapt_betas,
+            "adapt_rounds": adapt_rounds,
+            "adapt_sweeps": adapt_sweeps,
+        }
 
-        # Beta adaptation using sparse GPU path when available
-        adaptation_history: list[dict[str, Any]] = []
-        if adapt_betas and num_replicas > 2:
-            effective_adapt_sweeps = self._effective_adapt_sweeps(
-                adapt_sweeps=adapt_sweeps,
-                num_sweeps=num_sweeps,
-                n_spins=len(h_dense),
-            )
-            betas, adaptation_history = self._adapt_beta_schedule_sparse(
-                h_dense,
-                row_offsets_int32,
-                col_indices_int32,
-                values,
-                betas,
-                adapt_rounds=max(adapt_rounds, 1),
-                adapt_sweeps=effective_adapt_sweeps,
-                exchange_interval=exchange_interval,
-                offset_delta=offset_delta,
-                seed=seed,
-            )
-
-        # Call C++ backend
         try:
-            from digitalannealer._core import pt_sample_ising_sparse
-
-            samples, energies = pt_sample_ising_sparse(
-                **self._build_backend_kwargs(
-                    dtype=dtype,
-                    seed=seed,
-                    scalar_kwargs={"offset_delta": offset_delta},
-                    h=h_dense,
-                    row_offsets=row_offsets_int32,
-                    col_indices=col_indices_int32,
-                    values=values,
-                    betas=betas,
-                    num_sweeps=num_sweeps,
-                    num_reads=num_reads,
-                    exchange_interval=exchange_interval,
-                )
-            )
+            from digitalannealer._core import pt_sparse_model
         except ImportError:
-            # Fallback to CPU simulation using dense path
             warnings.warn(
                 "CUDA backend not available. Sparse PT mode is falling back to dense CPU "
                 "implementation, which may have different memory characteristics and "
@@ -451,18 +390,27 @@ class PTDASampler(BaseSampler):
                 RuntimeWarning,
                 stacklevel=2,
             )
-            h_dense_full, J_dense, _ = normalize_ising_to_dense(h, J)
-            h_dense_full, J_dense = self._cast_arrays(dtype, h_dense_full, J_dense)
-            samples, energies = self._sample_cpu(
-                h_dense_full,
-                J_dense,
-                betas,
-                num_sweeps,
-                num_reads,
-                exchange_interval,
-                offset_delta,
-                seed,
-                exchange_stats=None,
+            h_dense, J_dense, var_labels = normalize_ising_to_dense(h, J)
+            h_dense, J_dense = self._cast_arrays(dtype, h_dense, J_dense)
+            samples, energies, betas, adaptation_history = self._run_pt_cpu(
+                h_dense, J_dense, betas, **run_kwargs
+            )
+        else:
+            h_dense, row_offsets, col_indices, values, var_labels = (
+                normalize_ising_to_sparse(h, J)
+            )
+            h_dense, values = self._cast_arrays(dtype, h_dense, values)
+            # normalize_ising_to_sparse already guarantees the CSR contract that
+            # the backend checks, so skip the backend's O(nnz) re-validation.
+            model = pt_sparse_model(
+                h_dense,
+                row_offsets.astype(np.int32, copy=False),
+                col_indices.astype(np.int32, copy=False),
+                values,
+                check_csr=False,
+            )
+            samples, energies, betas, adaptation_history = self._run_pt_gpu(
+                model, betas, dtype=dtype, **run_kwargs
             )
 
         return self._build_sample_set(
@@ -471,9 +419,126 @@ class PTDASampler(BaseSampler):
             var_labels,
             dtype,
             extra_info=self._pt_info(
-                betas, adapt_betas, num_replicas, log_adaptation, adaptation_history
+                betas, adapt_betas, len(betas), log_adaptation, adaptation_history
             ),
         )
+
+    def _run_pt_gpu(
+        self,
+        model: Any,
+        betas: NDArray[np.floating[Any]],
+        *,
+        num_sweeps: int,
+        num_reads: int,
+        exchange_interval: int,
+        offset_delta: float,
+        seed: int | None,
+        adapt_betas: bool,
+        adapt_rounds: int,
+        adapt_sweeps: int | None,
+        dtype: np.dtype,
+    ) -> tuple[
+        NDArray[np.int8],
+        NDArray[np.floating[Any]],
+        NDArray[np.floating[Any]],
+        list[dict[str, Any]],
+    ]:
+        """Adapt betas and sample on a GPU-resident PT model (dense or sparse).
+
+        Every adaptation round and the main run share ``model``, so the problem
+        is validated and uploaded to the GPU only once. ``model`` is released on
+        return, also on error: otherwise the traceback, which references it,
+        would keep its GPU memory (e.g. while the caller retries with fewer reads).
+
+        Returns:
+            Tuple of (samples, energies, final_betas, adaptation_history).
+        """
+        try:
+            adaptation_history: list[dict[str, Any]] = []
+            if adapt_betas and len(betas) > 2:
+                betas, adaptation_history = self._adapt_beta_schedule_gpu(
+                    betas,
+                    adapt_rounds=max(adapt_rounds, 1),
+                    adapt_sweeps=self._effective_adapt_sweeps(
+                        adapt_sweeps=adapt_sweeps,
+                        num_sweeps=num_sweeps,
+                        n_spins=model.n_spins,
+                    ),
+                    exchange_interval=exchange_interval,
+                    offset_delta=offset_delta,
+                    seed=seed,
+                    stats_fn=model.exchange_stats,
+                )
+
+            samples, energies = model.sample(
+                **self._build_backend_kwargs(
+                    dtype=dtype,
+                    seed=seed,
+                    scalar_kwargs={"offset_delta": offset_delta},
+                    betas=betas,
+                    num_sweeps=num_sweeps,
+                    num_reads=num_reads,
+                    exchange_interval=exchange_interval,
+                )
+            )
+        finally:
+            model.release()
+        return samples, energies, betas, adaptation_history
+
+    def _run_pt_cpu(
+        self,
+        h: NDArray[np.floating[Any]],
+        J: NDArray[np.floating[Any]],
+        betas: NDArray[np.floating[Any]],
+        *,
+        num_sweeps: int,
+        num_reads: int,
+        exchange_interval: int,
+        offset_delta: float,
+        seed: int | None,
+        adapt_betas: bool,
+        adapt_rounds: int,
+        adapt_sweeps: int | None,
+    ) -> tuple[
+        NDArray[np.int8],
+        NDArray[np.floating[Any]],
+        NDArray[np.floating[Any]],
+        list[dict[str, Any]],
+    ]:
+        """Adapt betas and sample with the CPU fallback on a dense model.
+
+        Returns:
+            Tuple of (samples, energies, final_betas, adaptation_history).
+        """
+        adaptation_history: list[dict[str, Any]] = []
+        if adapt_betas and len(betas) > 2:
+            betas, adaptation_history = self._adapt_beta_schedule_cpu(
+                h,
+                J,
+                betas,
+                adapt_rounds=max(adapt_rounds, 1),
+                adapt_sweeps=self._effective_adapt_sweeps(
+                    adapt_sweeps=adapt_sweeps,
+                    num_sweeps=num_sweeps,
+                    n_spins=h.shape[0],
+                ),
+                exchange_interval=exchange_interval,
+                offset_delta=offset_delta,
+                seed=seed,
+            )
+
+        samples, energies = self._sample_cpu(
+            h,
+            J,
+            betas,
+            num_sweeps,
+            num_reads,
+            exchange_interval,
+            offset_delta,
+            seed,
+            exchange_stats=None,
+        )
+        return samples, energies, betas, adaptation_history
 
     @staticmethod
     def _pt_info(
@@ -521,10 +586,8 @@ class PTDASampler(BaseSampler):
         )
         return min(num_sweeps, effective_adapt_sweeps)
 
-    def _adapt_beta_schedule(
+    def _adapt_beta_schedule_gpu(
         self,
-        h: NDArray[np.floating[Any]],
-        J: NDArray[np.floating[Any]],
         betas: NDArray[np.floating[Any]],
         *,
         adapt_rounds: int,
@@ -532,26 +595,25 @@ class PTDASampler(BaseSampler):
         exchange_interval: int,
         offset_delta: float,
         seed: int | None,
+        stats_fn: Any,
     ) -> tuple[NDArray[np.floating[Any]], list[dict[str, Any]]]:
-        """Run short pre-runs to adapt intermediate betas using acceptance rates.
+        """Run short pre-runs to adapt intermediate betas using GPU acceptance rates.
 
         This implements Hukushima-style beta adaptation: runs short sampling rounds,
         measures replica exchange acceptance rates between adjacent temperatures,
-        and adjusts linear beta gaps using acceptance-rate scaling.
-
-        Uses the GPU backend for exchange statistics collection when available,
-        falling back to CPU simulation otherwise. GPU-based collection produces
-        accurate statistics from the actual CUDA kernels even for large N.
+        and adjusts linear beta gaps using acceptance-rate scaling. Statistics come
+        from the actual CUDA kernels, which stays accurate even for large N.
 
         Args:
-            h: Linear biases (dense array).
-            J: Quadratic couplings (dense array).
             betas: Initial beta schedule.
             adapt_rounds: Number of adaptation iterations.
             adapt_sweeps: Sweeps per adaptation round.
             exchange_interval: Sweeps between exchange attempts.
             offset_delta: Dynamic offset increment.
             seed: Random seed for adaptation runs.
+            stats_fn: ``exchange_stats`` of a GPU-resident PT model; called as
+                ``stats_fn(betas, num_sweeps, num_reads, exchange_interval,
+                offset_delta, seed)``.
 
         Returns:
             Tuple of (adapted_betas, adaptation_history) where:
@@ -564,136 +626,6 @@ class PTDASampler(BaseSampler):
             - The first and last betas (``beta_min`` / ``beta_max``) are always
               kept fixed; only the intermediate values are adjusted.
         """
-        try:
-            from digitalannealer._core import pt_exchange_stats
-
-            return self._adapt_beta_schedule_gpu(
-                h,
-                J,
-                betas,
-                adapt_rounds=adapt_rounds,
-                adapt_sweeps=adapt_sweeps,
-                exchange_interval=exchange_interval,
-                offset_delta=offset_delta,
-                seed=seed,
-                stats_fn=pt_exchange_stats,
-            )
-        except ImportError:
-            return self._adapt_beta_schedule_cpu(
-                h,
-                J,
-                betas,
-                adapt_rounds=adapt_rounds,
-                adapt_sweeps=adapt_sweeps,
-                exchange_interval=exchange_interval,
-                offset_delta=offset_delta,
-                seed=seed,
-            )
-
-    def _adapt_beta_schedule_sparse(
-        self,
-        h: NDArray[np.floating[Any]],
-        row_offsets: NDArray[np.int32],
-        col_indices: NDArray[np.int32],
-        values: NDArray[np.floating[Any]],
-        betas: NDArray[np.floating[Any]],
-        *,
-        adapt_rounds: int,
-        adapt_sweeps: int,
-        exchange_interval: int,
-        offset_delta: float,
-        seed: int | None,
-    ) -> tuple[NDArray[np.floating[Any]], list[dict[str, Any]]]:
-        """Run sparse-mode beta adaptation using GPU exchange stats."""
-        try:
-            from digitalannealer._core import pt_exchange_stats_sparse
-
-            def sparse_stats_fn(
-                h_arr: NDArray,
-                _J_unused: NDArray,
-                betas_arr: NDArray,
-                num_sweeps: int,
-                num_reads: int,
-                exc_interval: int,
-                od: float,
-                s: int,
-            ) -> NDArray:
-                return pt_exchange_stats_sparse(
-                    h=h_arr,
-                    row_offsets=row_offsets,
-                    col_indices=col_indices,
-                    values=values,
-                    betas=betas_arr,
-                    num_sweeps=num_sweeps,
-                    num_reads=num_reads,
-                    exchange_interval=exc_interval,
-                    offset_delta=od,
-                    seed=s,
-                )
-
-            return self._adapt_beta_schedule_gpu(
-                h,
-                np.empty(0),  # J unused for sparse GPU path
-                betas,
-                adapt_rounds=adapt_rounds,
-                adapt_sweeps=adapt_sweeps,
-                exchange_interval=exchange_interval,
-                offset_delta=offset_delta,
-                seed=seed,
-                stats_fn=sparse_stats_fn,
-            )
-        except ImportError:
-            # CPU fallback: reconstruct dense J from CSR for _adapt_beta_schedule_cpu
-            n_spins = len(h)
-            J_dense = np.zeros((n_spins, n_spins), dtype=betas.dtype)
-            row_offsets_int = row_offsets.astype(np.int64, copy=False)
-            nnz = int(row_offsets_int[-1])
-            if nnz > 0:
-                row_counts = np.diff(row_offsets_int)
-                row_indices = np.repeat(np.arange(n_spins, dtype=np.int64), row_counts)
-                col_idx = col_indices[:nnz].astype(np.int64, copy=False)
-                vals = values[:nnz].astype(betas.dtype, copy=False)
-                J_dense[row_indices, col_idx] = vals
-            return self._adapt_beta_schedule_cpu(
-                h.astype(betas.dtype, copy=False),
-                J_dense,
-                betas,
-                adapt_rounds=adapt_rounds,
-                adapt_sweeps=adapt_sweeps,
-                exchange_interval=exchange_interval,
-                offset_delta=offset_delta,
-                seed=seed,
-            )
-
-    def _adapt_beta_schedule_gpu(
-        self,
-        h: NDArray[np.floating[Any]],
-        J: NDArray[np.floating[Any]],
-        betas: NDArray[np.floating[Any]],
-        *,
-        adapt_rounds: int,
-        adapt_sweeps: int,
-        exchange_interval: int,
-        offset_delta: float,
-        seed: int | None,
-        stats_fn: Any,
-    ) -> tuple[NDArray[np.floating[Any]], list[dict[str, Any]]]:
-        """Run beta adaptation using GPU exchange statistics collection.
-
-        Args:
-            h: Linear biases (dense array).
-            J: Quadratic couplings (dense array, unused for sparse path).
-            betas: Initial beta schedule.
-            adapt_rounds: Number of adaptation iterations.
-            adapt_sweeps: Sweeps per adaptation round.
-            exchange_interval: Sweeps between exchange attempts.
-            offset_delta: Dynamic offset increment.
-            seed: Random seed for adaptation runs.
-            stats_fn: Callable that collects exchange stats on GPU.
-
-        Returns:
-            Tuple of (adapted_betas, adaptation_history).
-        """
         adapted_betas = np.asarray(betas, dtype=betas.dtype, copy=True)
         history: list[dict[str, Any]] = []
         current_seed = seed
@@ -701,8 +633,6 @@ class PTDASampler(BaseSampler):
         for round_idx in range(adapt_rounds):
             acceptance = np.asarray(
                 stats_fn(
-                    h,
-                    J,
                     adapted_betas,
                     adapt_sweeps,
                     _ADAPT_NUM_READS,

@@ -472,6 +472,49 @@ class TestPTDASampler:
             f"Expected ground state energy ~-1, got {best_energy}"
         )
 
+    @pytest.mark.parametrize("sparse", [False, True])
+    def test_failed_run_releases_gpu_model(self, monkeypatch, sparse):
+        """A run that fails after the upload still frees the model's GPU memory:
+        the traceback references the model, so leaving it to garbage collection
+        would hold the memory while the caller handles the error."""
+        import digitalannealer._core as _core
+
+        factory_name = "pt_sparse_model" if sparse else "pt_dense_model"
+        real_factory = getattr(_core, factory_name)
+        uploaded = []
+
+        class FailingSample:
+            """Real model whose main run fails after the adaptation rounds."""
+
+            def __init__(self, model):
+                self._model = model
+                self.n_spins = model.n_spins
+                self.exchange_stats = model.exchange_stats
+
+            def sample(self, **kwargs):
+                raise RuntimeError("simulated failure in the main run")
+
+            def release(self):
+                self._model.release()
+
+        def upload(*args, **kwargs):
+            model = real_factory(*args, **kwargs)
+            uploaded.append(model)
+            return FailingSample(model)
+
+        monkeypatch.setattr(_core, factory_name, upload)
+        h = {0: -1.0, 1: 1.0, 2: 0.5}
+        J = {(0, 1): -1.0, (1, 2): 0.5}
+
+        with pytest.raises(RuntimeError, match="simulated failure"):
+            PTDASampler(seed=42).sample_ising(
+                h, J, num_sweeps=50, num_reads=2, num_replicas=5, sparse=sparse
+            )
+
+        assert len(uploaded) == 1
+        with pytest.raises(RuntimeError, match="released"):
+            _ = uploaded[0].n_spins
+
 
 class TestPTDASamplerSparse:
     """Tests for PTDASampler sparse mode (CSR format)."""
@@ -714,6 +757,16 @@ class _PTCoreProblem:
             )
         return np.asarray(rates, dtype=np.float64)
 
+    def model(self):
+        """Upload the problem once as a GPU-resident PT model."""
+        import digitalannealer._core as _core
+
+        if self.mode == "dense":
+            return _core.pt_dense_model(self.h, self.J)
+        return _core.pt_sparse_model(
+            self.h, self.row_offsets, self.col_indices, self.values
+        )
+
     def energy(self, spins):
         s = spins.astype(np.float64)
         return float(
@@ -769,6 +822,44 @@ class TestPTCoreReads:
         )
 
         np.testing.assert_allclose(both, (first + second) / 2, atol=1e-6)
+
+    def test_resident_model_matches_one_shot_calls(self, mode, dtype):
+        """Beta adaptation reuses one uploaded model for every stats round and
+        the main run; each call on it must equal the one-shot entry point."""
+        problem = _PTCoreProblem(mode, dtype)
+        model = problem.model()
+        run = (self.NUM_SWEEPS, 2, self.EXCHANGE_INTERVAL, 0.1)
+
+        for seed in (self.SEED, self.SEED + 1):
+            rates = np.asarray(model.exchange_stats(problem.betas, *run, seed))
+            np.testing.assert_array_equal(
+                rates, problem.stats(self.NUM_SWEEPS, 2, self.EXCHANGE_INTERVAL, seed)
+            )
+        samples, energies = model.sample(problem.betas, *run, self.SEED)
+        expected_samples, expected_energies = problem.sample(
+            self.NUM_SWEEPS, 2, self.EXCHANGE_INTERVAL, self.SEED
+        )
+        np.testing.assert_array_equal(samples, expected_samples)
+        np.testing.assert_array_equal(energies, expected_energies)
+        assert model.n_spins == len(problem.h)
+
+    def test_released_model_rejects_further_calls(self, mode, dtype):
+        """release() frees the device buffers at once; the handle then refuses
+        every use instead of touching freed memory, and releasing again is a
+        no-op."""
+        problem = _PTCoreProblem(mode, dtype)
+        model = problem.model()
+        run = (self.NUM_SWEEPS, 1, self.EXCHANGE_INTERVAL, 0.1, self.SEED)
+
+        model.release()
+        model.release()
+
+        with pytest.raises(RuntimeError, match="released"):
+            _ = model.n_spins
+        with pytest.raises(RuntimeError, match="released"):
+            model.sample(problem.betas, *run)
+        with pytest.raises(RuntimeError, match="released"):
+            model.exchange_stats(problem.betas, *run)
 
     def test_reported_energy_matches_returned_sample(self, mode, dtype):
         """Final energies are recomputed from the spins rather than taken from the

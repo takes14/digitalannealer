@@ -24,7 +24,7 @@ The project is a Python API + PyBind11 + C++/CUDA backend stack:
     - per-call seed resolution.
 - Normalization utilities:
     - `normalize_ising_to_dense()` returns dense symmetric `h`, `J`, and `var_labels`. An array `J` that is already symmetric (for example from `qubo_to_ising`) is copied rather than averaged again.
-    - `normalize_ising_to_sparse()` returns `h`, CSR (`row_offsets`, `col_indices`, `values`), and `var_labels`. Its CSR satisfies every invariant in 3.2 and holds at most `2**31 - 1` entries (`ValueError` otherwise), so `DASampler` passes `check_csr=False` to the backend.
+    - `normalize_ising_to_sparse()` returns `h`, CSR (`row_offsets`, `col_indices`, `values`), and `var_labels`. Its CSR satisfies every invariant in 3.2 and holds at most `2**31 - 1` entries (`ValueError` otherwise), so the samplers pass `check_csr=False` to the backend.
 - CSR-specific Python validation helper exists (`validate_csr_structure`) for CSR built outside the normalizer; it applies the same checks and messages as the bindings (3.2) and also runs without the extension.
 
 ## 2.2 DA schedule construction
@@ -37,9 +37,8 @@ The project is a Python API + PyBind11 + C++/CUDA backend stack:
 
 - `PTDASampler.sample_ising()` builds initial replica betas with:
     - `betas = np.linspace(beta_min, beta_max, num_replicas, dtype=dtype)`.
-- If `adapt_betas=True` and `num_replicas > 2`, it runs adaptation rounds before the main PT run:
-    - prefers GPU exchange-stat collection (`pt_exchange_stats` / `pt_exchange_stats_sparse`),
-    - falls back to CPU only when C++ extension import is unavailable.
+- With the extension available, the problem is validated and uploaded once as a GPU-resident model (`pt_dense_model` / `pt_sparse_model`, see 4.3). If `adapt_betas=True` and `num_replicas > 2`, every adaptation round calls `model.exchange_stats(...)`, then the main run calls `model.sample(...)` on the same model. The sampler calls `model.release()` in a `finally` block, so a failed run frees the model's GPU memory before the exception reaches the caller instead of when its traceback is dropped.
+- Without the extension, adaptation and sampling both run on the CPU on a dense model (sparse mode included).
 - Adaptation updates run in linear-β space, scaling each pair gap by acceptance/mean-acceptance (`p_m/c` style) and then renormalizing deltas so the endpoints stay fixed (`beta_min`/`beta_max`).
 
 ## 2.4 Backend invocation contract
@@ -75,15 +74,15 @@ Before sparse GPU entry, bindings enforce:
 - no duplicate columns per row,
 - strict symmetry: every `(i,j,v)` must have `(j,i,v)` with equal `v`.
 
-This is a hard precondition for sparse kernel correctness. `da_sample_ising_sparse` accepts `check_csr=False` to skip this O(nnz) pass for CSR built by `normalize_ising_to_sparse`, which already guarantees it; the shape checks always run. The PT entry points always check.
+This is a hard precondition for sparse kernel correctness. `da_sample_ising_sparse` and `pt_sparse_model` accept `check_csr=False` to skip this O(nnz) pass for CSR built by `normalize_ising_to_sparse`, which already guarantees it; the shape checks always run. The one-shot PT entry points always check.
 
 ## 3.3 Exposed backend API
 
 Bindings export:
 
 - `da_sample_ising`, `da_sample_ising_sparse`,
-- `pt_sample_ising`, `pt_sample_ising_sparse`,
-- `pt_exchange_stats`, `pt_exchange_stats_sparse`,
+- `pt_dense_model`, `pt_sparse_model`: upload a PT model once and return a handle (`PtDenseModelFloat32/64`, `PtSparseModelFloat32/64`) with `sample(...)`, `exchange_stats(...)` and `release()` (frees the device buffers at once; later calls raise `RuntimeError`, and a call already running on another thread keeps the buffers until it returns),
+- `pt_sample_ising`, `pt_sample_ising_sparse`, `pt_exchange_stats`, `pt_exchange_stats_sparse`: one-shot calls that build a model for that call only,
 - `check_vram_dense_da` (dense DA estimator check only; shares `checkedDenseDAPoolBytes` with `da_sample_gpu`).
 
 All heavy calls run under `py::gil_scoped_release`.
@@ -117,13 +116,15 @@ Flow mirrors dense DA but uses CSR arrays and sparse kernels:
 
 ## 4.3 PT engines (`pt_sample_gpu`, `pt_sample_sparse_gpu`)
 
+`PtDenseModel` (`h`, `J`) and `PtSparseModel` (`h` and CSR) hold the problem on the device in their own pool, checked against free VRAM when built. Every engine entry point has an overload that takes a model; the host-pointer overloads build a model for the call. Run pools below therefore hold only run and replica state.
+
 ### Dense (`runDensePT`, shared by `pt_sample_gpu` and `pt_exchange_stats_gpu`)
 
 1. Choose the launch mode and batch size B:
     - `preferPersistentDensePT(reg_k, exchange_interval)` decides whether Auto tries the persistent kernel: always for register-resident K < 16, and for K = 16 (float) only while `exchange_interval ≤ 10`. That variant spills under the 64-register cap and its sweep costs ~7% more; on an A800 per-round launches win from about 10 sweeps per round.
     - `densePTPersistentMaxBatches` returns how many reads of `num_replicas` blocks can be co-resident (occupancy × SMs). It returns 0 in four cases: the generic kernel; no cooperative-launch support; kernel code generated for compute capability < 6.0 (no grid sync); and a read whose exchange RNG states and map exceed the 32 KB dynamic shared-memory budget (about 630 replicas).
     - B = min(`num_reads`, 65535 (grid y), reads that fit in VRAM, persistent capacity). On the per-round path the persistent capacity is replaced by `maxRoundBatchReads`: 8 replica slots per SM. Beyond that every SM already has blocks queued, so a larger B would only hold more VRAM. `estimateVramDensePT(n, R, EI, B)` counts the shared model buffers once and the replica state B times. If one read does not fit, the existing "insufficient GPU memory" error is raised.
-2. Allocate one pool: model (`h`, `J`, `betas`, `d_pt_schedule`), then `[B × R]` replica state (`spins`, `delta_e`, `energies`, `offsets`, 2× `energy_exchange`, `replica_map`, exchange RNG), plus per-read seeds.
+2. Allocate one run pool: shared run buffers (`betas`, `d_pt_schedule`), then `[B × R]` replica state (`spins`, `delta_e`, `energies`, `offsets`, 2× `energy_exchange`, `replica_map`, exchange RNG), plus per-read seeds.
 3. For each batch of B reads (read b owns replica slots `[b·R, (b+1)·R)`):
     - upload per-read seeds (`generate_pt_actual_seed` / `generate_pt_exchange_seed` of the read index),
     - seed exchange RNG state t of read b with `curand_init(seed_b, t, 0)`, reset each map to identity, initialize spins per read seed, compute initial `delta_e` and energies over all B·R slots, zero offsets,
@@ -132,11 +133,11 @@ Flow mirrors dense DA but uses CSR arrays and sparse kernels:
     - sampling: recompute energies from the final spins, sync, then copy each read's lowest-energy replica.
 4. Random streams are keyed by (read seed, read-local physical index), so every read returns the same sample whatever B or the launch mode.
 
-### Sparse (`pt_sample_sparse_gpu`)
+### Sparse (`runSparsePT`, shared by `pt_sample_sparse_gpu` and `pt_exchange_stats_sparse_gpu`)
 
 Host-orchestrated in rounds, one read at a time:
 
-1. Allocate model + replica state buffers (`spins`, `delta_e`, `energies`, `replica_map`, RNG states, `d_pt_schedule`, persistent `d_offsets`).
+1. Allocate replica state buffers (`spins`, `delta_e`, `energies`, `replica_map`, RNG states, `d_pt_schedule`, persistent `d_offsets`).
 2. Track the round length the device schedule `d_pt_schedule` is laid out for. The update kernel reads it as `betas[temp_idx * sweeps_this_round + s]`, so the constant per-replica block (shape `[num_replicas * sweeps_this_round]`) is uploaded before any round whose length differs from the current layout: the first round, a shorter final round, and the first round of the next read.
 3. For each read:
     - initialize exchange RNG states,
@@ -151,7 +152,7 @@ Host-orchestrated in rounds, one read at a time:
 
 ## 4.4 PT exchange statistics engines
 
-`pt_exchange_stats_gpu` (dense, batched as in 4.3) and `pt_exchange_stats_sparse_gpu` run short PT rounds and collect per-pair attempt/accept counts on device.
+`pt_exchange_stats_gpu` (dense, batched as in 4.3) and `pt_exchange_stats_sparse_gpu` (sparse, as in 4.3) run the same PT rounds as sampling and collect per-pair attempt/accept counts on device instead of selecting samples.
 
 - Warmup exchange cycles are skipped from counting (`computeAdaptWarmupExchangeCycles`).
 - Final output is acceptance rate per adjacent pair: `accepts / attempts`.

@@ -84,10 +84,10 @@ The Python layer provides dimod-compatible user APIs and delegates compute-heavy
 - **`PTDASampler` (ptda_sampler.py):**
     - Public API: `sample_ising()` / `sample_qubo()`.
     - Builds linearly spaced replica betas in beta-space (`num_replicas`) and runs PT sampling via:
-        - Dense backend: `pt_sample_ising`
-        - Sparse backend: `pt_sample_ising_sparse`
+        - Dense backend: `pt_dense_model` (uploaded once), then `model.sample`
+        - Sparse backend: `pt_sparse_model` (uploaded once), then `model.sample`
     - Supports optional beta adaptation (`adapt_betas=True` by default for `num_replicas > 2`), adjusting intermediate betas in linear-β space while keeping endpoints fixed (`beta_min`/`beta_max`).
-    - Uses GPU exchange-stat collection (`pt_exchange_stats`, `pt_exchange_stats_sparse`) when the extension is available; falls back to CPU stats only when extension import fails.
+    - Uses GPU exchange-stat collection (`model.exchange_stats` on the same uploaded model) when the extension is available; falls back to CPU stats only when extension import fails.
     - Returns PT metadata in `SampleSet.info` (`betas`, `beta_adaptation_used`, and optional adaptation history).
 
 - **`ptda_cpu.py`:**
@@ -133,7 +133,8 @@ The backend is split into bindings, engine orchestration, and kernel compute lay
     - Release the GIL around backend execution (`py::gil_scoped_release`).
 - **Exposed functions (current):**
     - Sampling: `da_sample_ising`, `da_sample_ising_sparse`, `pt_sample_ising`, `pt_sample_ising_sparse`
-    - PT adaptation stats: `pt_exchange_stats`, `pt_exchange_stats_sparse`
+    - PT models uploaded once for adaptation and sampling: `pt_dense_model`, `pt_sparse_model` (`sample`, `exchange_stats`)
+    - PT adaptation stats (one-shot): `pt_exchange_stats`, `pt_exchange_stats_sparse`
     - Utility: `check_vram_dense_da`
 
 #### 2.2.2 Engine Layer (`src/engine/`)
