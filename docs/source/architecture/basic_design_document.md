@@ -12,8 +12,11 @@ The Python layer provides dimod-compatible interfaces and input normalization, w
 The repository is organized around a Python frontend and a CUDA backend:
 
 ```text
-digital_annealer/
+digitalannealer/
 ├── benchmarks/              # Performance benchmarking scripts
+├── docs/                    # Sphinx documentation and design documents
+├── examples/                # Runnable usage scripts
+├── tools/                   # Lint, test, and docs helper scripts
 ├── digitalannealer/         # Python package (public API)
 │   ├── __init__.py
 │   ├── _core.pyi            # Type stubs for PyBind11 extension API
@@ -46,6 +49,8 @@ digital_annealer/
 │   │   ├── pt_exchange.cu
 │   │   └── pt_exchange_pair.cuh  # exchange decision shared by every PT path
 │   └── utils/
+│       ├── cuda_check.cuh
+│       ├── cuda_helpers.cuh
 │       ├── cuda_stream.cuh
 │       ├── device_pool.cuh
 │       ├── device_props_cache.cuh

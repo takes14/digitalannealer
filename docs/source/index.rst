@@ -11,8 +11,9 @@ entirely on the GPU to eliminate PCIe transfer overhead.
 Features
 --------
 
-- **All-GPU Execution**: Annealing loop, parallel trial, and replica exchange
-  all run inside a single CUDA kernel launch.
+- **All-GPU Execution**: The annealing loop, parallel trial, and replica
+  exchange all run on the GPU.  DA runs the full schedule in a single kernel
+  launch; PT is driven by the C++ engine without Python in the loop.
 - **Massive Parallelism**: Parallel trial spin updates evaluate all candidate
   flips in a single sweep.
 - **Dynamic Offset**: Rejection-based offset mechanism helps escape local
@@ -37,6 +38,7 @@ Quick example:
 
 .. code-block:: python
 
+   import numpy as np
    from digitalannealer import DASampler
 
    sampler = DASampler(seed=42)

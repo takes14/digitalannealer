@@ -77,7 +77,7 @@ The primary execution path runs annealing and (for PT) replica exchange on GPU. 
     - Empty or non-finite `Q` is rejected.
     - `sample_qubo` converts QUBO→Ising, calls `sample_ising`, then returns `BINARY` `SampleSet` with energy offset applied.
 - **Dense normalization:**
-    - Array `J` is symmetrized as `(J + J.T) / 2`.
+    - Array `J` is symmetrized as `(J + J.T) / 2`; an already symmetric `J` is copied unchanged.
     - Dict variables are remapped to dense indices; original labels are preserved in `SampleSet` variables.
 - **Sparse normalization (CSR):**
     - Produces symmetric CSR with no diagonal entries.
