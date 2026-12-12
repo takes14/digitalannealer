@@ -117,9 +117,9 @@ static void validate_csr_internal(const int32_t* row_offsets_ptr, const int32_t*
             }
             if (it->second != v) {
                 throw std::invalid_argument(
-                    "CSR symmetric edge value mismatch: (" + std::to_string(i) + ", " +
-                    std::to_string(j) + ") = " + std::to_string(v) + " but (" + std::to_string(j) +
-                    ", " + std::to_string(i) + ") = " + std::to_string(it->second));
+                    "CSR must be symmetric: value mismatch between (" + std::to_string(i) + ", " +
+                    std::to_string(j) + ")=" + std::to_string(v) + " and (" + std::to_string(j) +
+                    ", " + std::to_string(i) + ")=" + std::to_string(it->second));
             }
         }
     }
@@ -142,7 +142,12 @@ static int validate_dense_inputs(const TypedArray<FloatT>& h, const TypedArray<F
 }
 
 /**
- * @brief Validate sparse CSR array shapes and run full structural check.
+ * @brief Validate sparse CSR array shapes and, unless disabled, the CSR structure.
+ *
+ * @param check_csr  Run validate_csr_internal.  Only callers that built the CSR
+ *                   themselves under the same contract (DASampler, via
+ *                   normalize_ising_to_sparse) pass false; the shape checks
+ *                   always run.
  * @returns (n_spins, nnz) pair.
  * @throws std::invalid_argument on shape mismatch or structural violation.
  */
@@ -150,7 +155,8 @@ template <typename FloatT>
 static std::pair<int, int> validate_sparse_inputs(const TypedArray<FloatT>& h,
                                                   const Int32Array& row_offsets,
                                                   const Int32Array& col_indices,
-                                                  const TypedArray<FloatT>& values) {
+                                                  const TypedArray<FloatT>& values,
+                                                  bool check_csr = true) {
     if (h.ndim() != 1)
         throw std::invalid_argument("h must be a 1D array");
     if (row_offsets.ndim() != 1)
@@ -167,8 +173,9 @@ static std::pair<int, int> validate_sparse_inputs(const TypedArray<FloatT>& h,
                                     std::to_string(n_spins + 1) + ")");
     if (values.shape(0) != nnz)
         throw std::invalid_argument("values length must match col_indices length");
-    validate_csr_internal<FloatT>(row_offsets.data(), col_indices.data(), values.data(), n_spins,
-                                  nnz);
+    if (check_csr)
+        validate_csr_internal<FloatT>(row_offsets.data(), col_indices.data(), values.data(),
+                                      n_spins, nnz);
     return {n_spins, nnz};
 }
 
@@ -267,9 +274,10 @@ template <typename FloatT>
 py::tuple da_sample_ising_sparse_typed(py::array h_arr, Int32Array row_offsets,
                                        Int32Array col_indices, py::array values_arr,
                                        py::array beta_arr, int num_reads, double offset_delta,
-                                       int64_t seed) {
+                                       int64_t seed, bool check_csr) {
     TypedArray<FloatT> h(h_arr), values(values_arr), beta_schedule(beta_arr);
-    auto [n_spins, nnz] = validate_sparse_inputs<FloatT>(h, row_offsets, col_indices, values);
+    auto [n_spins, nnz] =
+        validate_sparse_inputs<FloatT>(h, row_offsets, col_indices, values, check_csr);
     if (beta_schedule.ndim() != 1)
         throw std::invalid_argument("beta_schedule must be a 1D array");
     int num_sweeps = beta_schedule.shape(0);
@@ -301,13 +309,14 @@ py::tuple da_sample_ising_sparse_typed(py::array h_arr, Int32Array row_offsets,
  */
 py::tuple da_sample_ising_sparse(py::array h, Int32Array row_offsets, Int32Array col_indices,
                                  py::array values, py::array beta_schedule, int num_reads,
-                                 double offset_delta, int64_t seed) {
+                                 double offset_delta, int64_t seed, bool check_csr) {
     if (h.dtype().is(py::dtype::of<double>())) {
         return da_sample_ising_sparse_typed<double>(h, row_offsets, col_indices, values,
-                                                    beta_schedule, num_reads, offset_delta, seed);
+                                                    beta_schedule, num_reads, offset_delta, seed,
+                                                    check_csr);
     }
     return da_sample_ising_sparse_typed<float>(h, row_offsets, col_indices, values, beta_schedule,
-                                               num_reads, offset_delta, seed);
+                                               num_reads, offset_delta, seed, check_csr);
 }
 
 /**
@@ -485,7 +494,8 @@ PYBIND11_MODULE(_core, m) {
     m.def("da_sample_ising_sparse", &digitalannealer::da_sample_ising_sparse,
           "Run Digital Annealer sampling on Ising model with sparse CSR input", py::arg("h"),
           py::arg("row_offsets"), py::arg("col_indices"), py::arg("values"),
-          py::arg("beta_schedule"), py::arg("num_reads"), py::arg("offset_delta"), py::arg("seed"));
+          py::arg("beta_schedule"), py::arg("num_reads"), py::arg("offset_delta"), py::arg("seed"),
+          py::arg("check_csr") = true);
 
     m.def("pt_sample_ising_sparse", &digitalannealer::pt_sample_ising_sparse,
           "Run Parallel Tempering Digital Annealer sampling with sparse CSR input", py::arg("h"),

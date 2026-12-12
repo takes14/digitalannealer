@@ -82,7 +82,7 @@ The primary execution path runs annealing and (for PT) replica exchange on GPU. 
 - **Sparse normalization (CSR):**
     - Produces symmetric CSR with no diagonal entries.
     - Python utility `validate_csr_structure` validates CSR invariants.
-    - Low-level `_core` bindings perform additional CSR structural validation and reject malformed CSR with clear exceptions.
+    - Low-level `_core` bindings perform the same CSR structural validation and reject malformed CSR with clear exceptions. `DASampler` skips it (`check_csr=False`) because its CSR comes from the normalizer, which guarantees it.
 - **Sparse mode behavior:**
     - `sparse=True` uses sparse GPU kernels when CUDA backend exists.
     - Sparse problem size is bounded only by VRAM; insufficient VRAM raises `RuntimeError` (no automatic dense GPU fallback).
