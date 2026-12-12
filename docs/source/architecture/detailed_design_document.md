@@ -23,7 +23,7 @@ The project is a Python API + PyBind11 + C++/CUDA backend stack:
     - `validate_dtype()` (supports `np.float32` and `np.float64`).
     - per-call seed resolution.
 - Normalization utilities:
-    - `normalize_ising_to_dense()` returns dense symmetric `h`, `J`, and `var_labels`.
+    - `normalize_ising_to_dense()` returns dense symmetric `h`, `J`, and `var_labels`. An array `J` that is already symmetric (for example from `qubo_to_ising`) is copied rather than averaged again.
     - `normalize_ising_to_sparse()` returns `h`, CSR (`row_offsets`, `col_indices`, `values`), and `var_labels`.
 - CSR-specific Python validation helper exists (`validate_csr_structure`) and mirrors kernel-facing constraints.
 
