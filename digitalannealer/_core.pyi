@@ -214,3 +214,90 @@ def pt_exchange_stats_sparse(
         Per-pair acceptance rates [num_replicas - 1], same dtype as h.
     """
     ...
+
+class _PtModel:
+    """A PT problem uploaded to the GPU once, for repeated runs.
+
+    Beta adaptation calls :meth:`exchange_stats` several times and then
+    :meth:`sample` on the same model, so the problem is validated and uploaded
+    only once. Obtain instances from :func:`pt_dense_model` or
+    :func:`pt_sparse_model`; the class is ``PtDenseModelFloat32``,
+    ``PtDenseModelFloat64``, ``PtSparseModelFloat32`` or ``PtSparseModelFloat64``
+    by mode and the dtype of ``h``.
+    """
+
+    @property
+    def n_spins(self) -> int: ...
+    def sample(
+        self,
+        betas: _FloatArray,
+        num_sweeps: int,
+        num_reads: int,
+        exchange_interval: int,
+        offset_delta: float,
+        seed: int,
+    ) -> tuple[NDArray[np.int8], _FloatArray]:
+        """Same as :func:`pt_sample_ising` on the resident model."""
+        ...
+    def exchange_stats(
+        self,
+        betas: _FloatArray,
+        num_sweeps: int,
+        num_reads: int,
+        exchange_interval: int,
+        offset_delta: float,
+        seed: int,
+    ) -> _FloatArray:
+        """Same as :func:`pt_exchange_stats` on the resident model."""
+        ...
+    def release(self) -> None:
+        """Free the model's GPU memory now.
+
+        Call it when done (e.g. in ``finally``): a traceback that references the
+        model would otherwise keep the memory until the traceback is dropped.
+        Later calls to ``n_spins``, :meth:`sample` or :meth:`exchange_stats`
+        raise ``RuntimeError``; a call already running finishes first.
+        """
+        ...
+
+PtDenseModelFloat32 = _PtModel
+PtDenseModelFloat64 = _PtModel
+PtSparseModelFloat32 = _PtModel
+PtSparseModelFloat64 = _PtModel
+
+def pt_dense_model(h: _FloatArray, J: _FloatArray) -> _PtModel:
+    """Validate a dense PT model and upload it to the GPU.
+
+    Args:
+        h: Linear biases [n_spins]. dtype determines precision (float32 or float64).
+        J: Symmetric interaction matrix [n_spins, n_spins].
+
+    Raises:
+        ValueError: If the shapes are inconsistent.
+        RuntimeError: If GPU memory is insufficient.
+    """
+    ...
+
+def pt_sparse_model(
+    h: _FloatArray,
+    row_offsets: NDArray[np.int32],
+    col_indices: NDArray[np.int32],
+    values: _FloatArray,
+    check_csr: bool = True,
+) -> _PtModel:
+    """Validate a sparse CSR PT model and upload it to the GPU.
+
+    Args:
+        h: Linear biases [n_spins]. dtype determines precision (float32 or float64).
+        row_offsets: CSR row pointers [n_spins + 1].
+        col_indices: CSR column indices [nnz].
+        values: CSR non-zero interaction values [nnz].
+        check_csr: Validate the CSR structure (see ``validate_csr_structure``).
+            Pass False only for CSR built by ``normalize_ising_to_sparse``;
+            invalid CSR is undefined behavior on the GPU.
+
+    Raises:
+        ValueError: If the shapes or (when checked) the CSR structure are invalid.
+        RuntimeError: If GPU memory is insufficient.
+    """
+    ...

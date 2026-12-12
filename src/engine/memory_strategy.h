@@ -49,6 +49,9 @@ constexpr size_t kDensePTAllocCount = 13;
 constexpr size_t kSparsePTAllocCount = 13;
 constexpr size_t kDensePTStatsAllocCount = 15;
 constexpr size_t kSparsePTStatsAllocCount = 15;
+/// Sub-allocations of a device-resident PT model (dense: h, J; sparse: h + CSR).
+constexpr size_t kDensePTModelAllocCount = 2;
+constexpr size_t kSparsePTModelAllocCount = 4;
 
 /**
  * @brief Add per-sub-allocation alignment overhead to a base VRAM estimate.
@@ -136,6 +139,25 @@ struct MemoryConfig {
 // ============================================================================
 
 /**
+ * @brief VRAM of the dense model buffers (h and J), shared by every read and replica.
+ */
+template <typename FloatT>
+inline size_t denseModelVramBytes(int n_spins) {
+    const size_t N = static_cast<size_t>(n_spins);
+    return N * sizeof(FloatT) + N * N * sizeof(FloatT);
+}
+
+/**
+ * @brief VRAM of the sparse model buffers (h and the CSR arrays).
+ */
+template <typename FloatT>
+inline size_t sparseModelVramBytes(int n_spins, int nnz) {
+    return static_cast<size_t>(n_spins) * sizeof(FloatT) +
+           static_cast<size_t>(n_spins + 1) * sizeof(int) +
+           static_cast<size_t>(nnz) * (sizeof(int) + sizeof(FloatT));
+}
+
+/**
  * @brief Compute the total VRAM required for dense DA mode (Philox RNG).
  *
  * Philox eliminates every curandState: acceptance draws and candidate
@@ -171,19 +193,17 @@ inline size_t estimateVramDensePT(int n_spins, int num_replicas, int exchange_in
     const size_t B = static_cast<size_t>(num_batches);
     const size_t M = B * R;  // replica slots
 
-    size_t total = 0;
-    total += N * sizeof(FloatT);        // d_h
-    total += N * N * sizeof(FloatT);    // d_J
-    total += R * sizeof(FloatT);        // d_betas
-    total += R * EI * sizeof(FloatT);   // d_pt_schedule (per-round launches)
-    total += M * N * sizeof(int8_t);    // d_spins
-    total += M * N * sizeof(FloatT);    // d_delta_e
-    total += M * sizeof(FloatT);        // d_energies
-    total += M * sizeof(FloatT);        // d_offsets (persistent dynamic offset)
-    total += 2 * M * sizeof(FloatT);    // d_energy_exchange (persistent kernel)
-    total += M * sizeof(int);           // d_replica_map
-    total += M * sizeof(curandState);   // d_exchange_rng
-    total += 2 * B * sizeof(uint64_t);  // d_read_seeds, d_exchange_seeds
+    size_t total = denseModelVramBytes<FloatT>(n_spins);  // d_h, d_J
+    total += R * sizeof(FloatT);                          // d_betas
+    total += R * EI * sizeof(FloatT);                     // d_pt_schedule (per-round launches)
+    total += M * N * sizeof(int8_t);                      // d_spins
+    total += M * N * sizeof(FloatT);                      // d_delta_e
+    total += M * sizeof(FloatT);                          // d_energies
+    total += M * sizeof(FloatT);                          // d_offsets (persistent dynamic offset)
+    total += 2 * M * sizeof(FloatT);                      // d_energy_exchange (persistent kernel)
+    total += M * sizeof(int);                             // d_replica_map
+    total += M * sizeof(curandState);                     // d_exchange_rng
+    total += 2 * B * sizeof(uint64_t);                    // d_read_seeds, d_exchange_seeds
     return total;
 }
 
@@ -216,18 +236,14 @@ inline size_t estimateVramSparsePT(int n_spins, int nnz, int num_replicas, int e
     const size_t M = static_cast<size_t>(num_replicas);
     const size_t EI = static_cast<size_t>(exchange_interval);
 
-    size_t total = 0;
-    total += N * sizeof(FloatT);                              // d_h
-    total += static_cast<size_t>(n_spins + 1) * sizeof(int);  // d_row_offsets
-    total += static_cast<size_t>(nnz) * sizeof(int);          // d_col_indices
-    total += static_cast<size_t>(nnz) * sizeof(FloatT);       // d_values
-    total += M * sizeof(FloatT);                              // d_betas
-    total += M * N * sizeof(int8_t);                          // d_spins
-    total += M * N * sizeof(FloatT);                          // d_delta_e
-    total += M * sizeof(FloatT);                              // d_energies
-    total += M * sizeof(int);                                 // d_replica_map
-    total += M * sizeof(curandState);                         // d_exchange_rng
-    total += M * EI * sizeof(FloatT);                         // d_pt_schedule
+    size_t total = sparseModelVramBytes<FloatT>(n_spins, nnz);  // d_h and CSR
+    total += M * sizeof(FloatT);                                // d_betas
+    total += M * N * sizeof(int8_t);                            // d_spins
+    total += M * N * sizeof(FloatT);                            // d_delta_e
+    total += M * sizeof(FloatT);                                // d_energies
+    total += M * sizeof(int);                                   // d_replica_map
+    total += M * sizeof(curandState);                           // d_exchange_rng
+    total += M * EI * sizeof(FloatT);                           // d_pt_schedule
     total += M * sizeof(FloatT);  // d_offsets (persistent dynamic offset)
     return total;
 }

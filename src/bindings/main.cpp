@@ -10,8 +10,11 @@
 #include <pybind11/stl.h>
 
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../engine/da_engine.h"
@@ -145,7 +148,7 @@ static int validate_dense_inputs(const TypedArray<FloatT>& h, const TypedArray<F
  * @brief Validate sparse CSR array shapes and, unless disabled, the CSR structure.
  *
  * @param check_csr  Run validate_csr_internal.  Only callers that built the CSR
- *                   themselves under the same contract (DASampler, via
+ *                   themselves under the same contract (the Python samplers, via
  *                   normalize_ising_to_sparse) pass false; the shape checks
  *                   always run.
  * @returns (n_spins, nnz) pair.
@@ -222,52 +225,6 @@ py::tuple da_sample_ising(py::array h, py::array J, py::array beta_schedule, int
 }
 
 /**
- * @brief Templated implementation for PT sampling (dense)
- */
-template <typename FloatT>
-py::tuple pt_sample_ising_typed(py::array h_arr, py::array J_arr, py::array betas_arr,
-                                int num_sweeps, int num_reads, int exchange_interval,
-                                double offset_delta, int64_t seed) {
-    TypedArray<FloatT> h(h_arr), J(J_arr), betas(betas_arr);
-    int n_spins = validate_dense_inputs<FloatT>(h, J);
-    if (betas.ndim() != 1)
-        throw std::invalid_argument("betas must be a 1D array");
-    int num_replicas = betas.shape(0);
-
-    const FloatT* h_ptr = h.data();
-    const FloatT* J_ptr = J.data();
-    const FloatT* betas_ptr = betas.data();
-
-    py::array_t<int8_t> samples({num_reads, n_spins});
-    py::array_t<FloatT> energies(num_reads);
-
-    int8_t* samples_ptr = samples.mutable_data();
-    FloatT* energies_ptr = energies.mutable_data();
-
-    {
-        py::gil_scoped_release release;
-        pt_sample_gpu<FloatT>(h_ptr, J_ptr, betas_ptr, n_spins, num_replicas, num_sweeps, num_reads,
-                              exchange_interval, static_cast<FloatT>(offset_delta), seed,
-                              samples_ptr, energies_ptr);
-    }
-
-    return py::make_tuple(samples, energies);
-}
-
-/**
- * @brief Python-callable wrapper for PT sampling — dispatches by dtype
- */
-py::tuple pt_sample_ising(py::array h, py::array J, py::array betas, int num_sweeps, int num_reads,
-                          int exchange_interval, double offset_delta, int64_t seed) {
-    if (h.dtype().is(py::dtype::of<double>())) {
-        return pt_sample_ising_typed<double>(h, J, betas, num_sweeps, num_reads, exchange_interval,
-                                             offset_delta, seed);
-    }
-    return pt_sample_ising_typed<float>(h, J, betas, num_sweeps, num_reads, exchange_interval,
-                                        offset_delta, seed);
-}
-
-/**
  * @brief Templated implementation for sparse DA sampling (CSR format)
  */
 template <typename FloatT>
@@ -319,162 +276,232 @@ py::tuple da_sample_ising_sparse(py::array h, Int32Array row_offsets, Int32Array
                                                num_reads, offset_delta, seed, check_csr);
 }
 
-/**
- * @brief Templated implementation for sparse PT sampling (CSR format)
- */
+// =============================================================================
+// Parallel Tempering: device-resident models
+// =============================================================================
+
 template <typename FloatT>
-py::tuple pt_sample_ising_sparse_typed(py::array h_arr, Int32Array row_offsets,
-                                       Int32Array col_indices, py::array values_arr,
-                                       py::array betas_arr, int num_sweeps, int num_reads,
-                                       int exchange_interval, double offset_delta, int64_t seed) {
-    TypedArray<FloatT> h(h_arr), values(values_arr), betas(betas_arr);
-    auto [n_spins, nnz] = validate_sparse_inputs<FloatT>(h, row_offsets, col_indices, values);
-    if (betas.ndim() != 1)
-        throw std::invalid_argument("betas must be a 1D array");
-    int num_replicas = betas.shape(0);
+static void runPtSample(const PtDenseModel<FloatT>& model, const FloatT* betas, int num_replicas,
+                        int num_sweeps, int num_reads, int exchange_interval, FloatT offset_delta,
+                        int64_t seed, int8_t* samples, FloatT* energies) {
+    pt_sample_gpu<FloatT>(model, betas, num_replicas, num_sweeps, num_reads, exchange_interval,
+                          offset_delta, seed, samples, energies);
+}
 
-    const FloatT* h_ptr = h.data();
-    const int32_t* row_offsets_ptr = row_offsets.data();
-    const int32_t* col_indices_ptr = col_indices.data();
-    const FloatT* values_ptr = values.data();
-    const FloatT* betas_ptr = betas.data();
+template <typename FloatT>
+static void runPtSample(const PtSparseModel<FloatT>& model, const FloatT* betas, int num_replicas,
+                        int num_sweeps, int num_reads, int exchange_interval, FloatT offset_delta,
+                        int64_t seed, int8_t* samples, FloatT* energies) {
+    pt_sample_sparse_gpu<FloatT>(model, betas, num_replicas, num_sweeps, num_reads,
+                                 exchange_interval, offset_delta, seed, samples, energies);
+}
 
-    py::array_t<int8_t> samples({num_reads, n_spins});
-    py::array_t<FloatT> energies(num_reads);
+template <typename FloatT>
+static void runPtExchangeStats(const PtDenseModel<FloatT>& model, const FloatT* betas,
+                               int num_replicas, int num_sweeps, int num_reads,
+                               int exchange_interval, FloatT offset_delta, int64_t seed,
+                               FloatT* acceptance) {
+    pt_exchange_stats_gpu<FloatT>(model, betas, num_replicas, num_sweeps, num_reads,
+                                  exchange_interval, offset_delta, seed, acceptance);
+}
 
-    int8_t* samples_ptr = samples.mutable_data();
-    FloatT* energies_ptr = energies.mutable_data();
-
-    {
-        py::gil_scoped_release release;
-        pt_sample_sparse_gpu<FloatT>(h_ptr, row_offsets_ptr, col_indices_ptr, values_ptr, betas_ptr,
-                                     n_spins, nnz, num_replicas, num_sweeps, num_reads,
-                                     exchange_interval, static_cast<FloatT>(offset_delta), seed,
-                                     samples_ptr, energies_ptr);
-    }
-
-    return py::make_tuple(samples, energies);
+template <typename FloatT>
+static void runPtExchangeStats(const PtSparseModel<FloatT>& model, const FloatT* betas,
+                               int num_replicas, int num_sweeps, int num_reads,
+                               int exchange_interval, FloatT offset_delta, int64_t seed,
+                               FloatT* acceptance) {
+    pt_exchange_stats_sparse_gpu<FloatT>(model, betas, num_replicas, num_sweeps, num_reads,
+                                         exchange_interval, offset_delta, seed, acceptance);
 }
 
 /**
- * @brief Python-callable wrapper for sparse PT sampling — dispatches by dtype
+ * @brief Python handle on a PT model uploaded to the device once.
+ *
+ * Beta adaptation calls exchange_stats() several times and then sample() on
+ * the same problem; the handle keeps h and J (dense or CSR) on the device so
+ * none of those calls re-validates or re-uploads them.
  */
+template <typename FloatT, typename Model>
+class PyPtModel {
+public:
+    explicit PyPtModel(std::unique_ptr<Model> model) : model_(std::move(model)) {}
+
+    int n_spins() const { return acquire()->n_spins(); }
+
+    /// Drop the handle's reference to the device buffers now instead of when
+    /// Python drops the handle: a traceback that still references the handle
+    /// would otherwise keep them. A call already running on another thread
+    /// holds its own reference, so the buffers are freed when it returns.
+    void release() {
+        std::shared_ptr<const Model> dropped = std::move(model_);
+        py::gil_scoped_release unlock;  // cudaFree may wait for the device
+        dropped.reset();
+    }
+
+    py::tuple sample(py::array betas_arr, int num_sweeps, int num_reads, int exchange_interval,
+                     double offset_delta, int64_t seed) const {
+        TypedArray<FloatT> betas(betas_arr);
+        if (betas.ndim() != 1)
+            throw std::invalid_argument("betas must be a 1D array");
+        const std::shared_ptr<const Model> model = acquire();
+        const int num_replicas = betas.shape(0);
+        const int n = model->n_spins();
+
+        py::array_t<int8_t> samples({num_reads, n});
+        py::array_t<FloatT> energies(num_reads);
+        const FloatT* betas_ptr = betas.data();
+        int8_t* samples_ptr = samples.mutable_data();
+        FloatT* energies_ptr = energies.mutable_data();
+        {
+            py::gil_scoped_release unlock;
+            runPtSample<FloatT>(*model, betas_ptr, num_replicas, num_sweeps, num_reads,
+                                exchange_interval, static_cast<FloatT>(offset_delta), seed,
+                                samples_ptr, energies_ptr);
+        }
+        return py::make_tuple(samples, energies);
+    }
+
+    py::array_t<FloatT> exchange_stats(py::array betas_arr, int num_sweeps, int num_reads,
+                                       int exchange_interval, double offset_delta,
+                                       int64_t seed) const {
+        TypedArray<FloatT> betas(betas_arr);
+        if (betas.ndim() != 1)
+            throw std::invalid_argument("betas must be a 1D array");
+        const std::shared_ptr<const Model> model = acquire();
+        const int num_replicas = betas.shape(0);
+        const int num_pairs = num_replicas - 1;
+        if (num_pairs < 1)
+            throw std::invalid_argument("Need at least 2 replicas for exchange stats");
+
+        py::array_t<FloatT> acceptance(num_pairs);
+        const FloatT* betas_ptr = betas.data();
+        FloatT* acceptance_ptr = acceptance.mutable_data();
+        {
+            py::gil_scoped_release unlock;
+            runPtExchangeStats<FloatT>(*model, betas_ptr, num_replicas, num_sweeps, num_reads,
+                                       exchange_interval, static_cast<FloatT>(offset_delta), seed,
+                                       acceptance_ptr);
+        }
+        return acceptance;
+    }
+
+private:
+    std::shared_ptr<const Model> acquire() const {
+        if (!model_)
+            throw std::runtime_error("PT model has been released");
+        return model_;
+    }
+
+    std::shared_ptr<const Model> model_;
+};
+
+template <typename FloatT>
+using PyPtDenseModel = PyPtModel<FloatT, PtDenseModel<FloatT>>;
+template <typename FloatT>
+using PyPtSparseModel = PyPtModel<FloatT, PtSparseModel<FloatT>>;
+
+/// Validate dense inputs and upload them as a PtDenseModel.
+template <typename FloatT>
+PyPtDenseModel<FloatT> make_pt_dense_model(py::array h_arr, py::array J_arr) {
+    TypedArray<FloatT> h(h_arr), J(J_arr);
+    const int n_spins = validate_dense_inputs<FloatT>(h, J);
+    std::unique_ptr<PtDenseModel<FloatT>> model;
+    {
+        py::gil_scoped_release release;
+        model = std::make_unique<PtDenseModel<FloatT>>(h.data(), J.data(), n_spins);
+    }
+    return PyPtDenseModel<FloatT>(std::move(model));
+}
+
+/// Validate CSR inputs (see validate_sparse_inputs) and upload them as a PtSparseModel.
+template <typename FloatT>
+PyPtSparseModel<FloatT> make_pt_sparse_model(py::array h_arr, Int32Array row_offsets,
+                                             Int32Array col_indices, py::array values_arr,
+                                             bool check_csr) {
+    TypedArray<FloatT> h(h_arr), values(values_arr);
+    auto [n_spins, nnz] =
+        validate_sparse_inputs<FloatT>(h, row_offsets, col_indices, values, check_csr);
+    std::unique_ptr<PtSparseModel<FloatT>> model;
+    {
+        py::gil_scoped_release release;
+        model = std::make_unique<PtSparseModel<FloatT>>(
+            h.data(), row_offsets.data(), col_indices.data(), values.data(), n_spins, nnz);
+    }
+    return PyPtSparseModel<FloatT>(std::move(model));
+}
+
+/// pt_dense_model: dispatch by dtype of h.
+py::object pt_dense_model(py::array h, py::array J) {
+    if (h.dtype().is(py::dtype::of<double>()))
+        return py::cast(make_pt_dense_model<double>(h, J));
+    return py::cast(make_pt_dense_model<float>(h, J));
+}
+
+/// pt_sparse_model: dispatch by dtype of h.
+py::object pt_sparse_model(py::array h, Int32Array row_offsets, Int32Array col_indices,
+                           py::array values, bool check_csr) {
+    if (h.dtype().is(py::dtype::of<double>()))
+        return py::cast(
+            make_pt_sparse_model<double>(h, row_offsets, col_indices, values, check_csr));
+    return py::cast(make_pt_sparse_model<float>(h, row_offsets, col_indices, values, check_csr));
+}
+
+// One-shot PT entry points: upload a model for this call only.
+
+py::tuple pt_sample_ising(py::array h, py::array J, py::array betas, int num_sweeps, int num_reads,
+                          int exchange_interval, double offset_delta, int64_t seed) {
+    if (h.dtype().is(py::dtype::of<double>()))
+        return make_pt_dense_model<double>(h, J).sample(betas, num_sweeps, num_reads,
+                                                        exchange_interval, offset_delta, seed);
+    return make_pt_dense_model<float>(h, J).sample(betas, num_sweeps, num_reads, exchange_interval,
+                                                   offset_delta, seed);
+}
+
 py::tuple pt_sample_ising_sparse(py::array h, Int32Array row_offsets, Int32Array col_indices,
                                  py::array values, py::array betas, int num_sweeps, int num_reads,
                                  int exchange_interval, double offset_delta, int64_t seed) {
-    if (h.dtype().is(py::dtype::of<double>())) {
-        return pt_sample_ising_sparse_typed<double>(h, row_offsets, col_indices, values, betas,
-                                                    num_sweeps, num_reads, exchange_interval,
-                                                    offset_delta, seed);
-    }
-    return pt_sample_ising_sparse_typed<float>(h, row_offsets, col_indices, values, betas,
-                                               num_sweeps, num_reads, exchange_interval,
-                                               offset_delta, seed);
+    if (h.dtype().is(py::dtype::of<double>()))
+        return make_pt_sparse_model<double>(h, row_offsets, col_indices, values, true)
+            .sample(betas, num_sweeps, num_reads, exchange_interval, offset_delta, seed);
+    return make_pt_sparse_model<float>(h, row_offsets, col_indices, values, true)
+        .sample(betas, num_sweeps, num_reads, exchange_interval, offset_delta, seed);
 }
 
-// =============================================================================
-// PT exchange statistics collection (for GPU-based beta adaptation)
-// =============================================================================
-
-/**
- * @brief Templated implementation for dense exchange stats collection
- */
-template <typename FloatT>
-py::array_t<FloatT> pt_exchange_stats_typed(py::array h_arr, py::array J_arr, py::array betas_arr,
-                                            int num_sweeps, int num_reads, int exchange_interval,
-                                            double offset_delta, int64_t seed) {
-    TypedArray<FloatT> h(h_arr), J(J_arr), betas(betas_arr);
-    int n_spins = validate_dense_inputs<FloatT>(h, J);
-    if (betas.ndim() != 1)
-        throw std::invalid_argument("betas must be a 1D array");
-    int num_replicas = betas.shape(0);
-    int num_pairs = num_replicas - 1;
-    if (num_pairs < 1)
-        throw std::invalid_argument("Need at least 2 replicas for exchange stats");
-
-    const FloatT* h_ptr = h.data();
-    const FloatT* J_ptr = J.data();
-    const FloatT* betas_ptr = betas.data();
-
-    py::array_t<FloatT> acceptance(num_pairs);
-    FloatT* acceptance_ptr = acceptance.mutable_data();
-
-    {
-        py::gil_scoped_release release;
-        pt_exchange_stats_gpu<FloatT>(h_ptr, J_ptr, betas_ptr, n_spins, num_replicas, num_sweeps,
-                                      num_reads, exchange_interval,
-                                      static_cast<FloatT>(offset_delta), seed, acceptance_ptr);
-    }
-
-    return acceptance;
-}
-
-/**
- * @brief Python-callable wrapper for dense exchange stats — dispatches by dtype
- */
 py::array pt_exchange_stats(py::array h, py::array J, py::array betas, int num_sweeps,
                             int num_reads, int exchange_interval, double offset_delta,
                             int64_t seed) {
-    if (h.dtype().is(py::dtype::of<double>())) {
-        return pt_exchange_stats_typed<double>(h, J, betas, num_sweeps, num_reads,
-                                               exchange_interval, offset_delta, seed);
-    }
-    return pt_exchange_stats_typed<float>(h, J, betas, num_sweeps, num_reads, exchange_interval,
-                                          offset_delta, seed);
+    if (h.dtype().is(py::dtype::of<double>()))
+        return make_pt_dense_model<double>(h, J).exchange_stats(
+            betas, num_sweeps, num_reads, exchange_interval, offset_delta, seed);
+    return make_pt_dense_model<float>(h, J).exchange_stats(betas, num_sweeps, num_reads,
+                                                           exchange_interval, offset_delta, seed);
 }
 
-/**
- * @brief Templated implementation for sparse exchange stats collection
- */
-template <typename FloatT>
-py::array_t<FloatT> pt_exchange_stats_sparse_typed(py::array h_arr, Int32Array row_offsets,
-                                                   Int32Array col_indices, py::array values_arr,
-                                                   py::array betas_arr, int num_sweeps,
-                                                   int num_reads, int exchange_interval,
-                                                   double offset_delta, int64_t seed) {
-    TypedArray<FloatT> h(h_arr), values(values_arr), betas(betas_arr);
-    auto [n_spins, nnz] = validate_sparse_inputs<FloatT>(h, row_offsets, col_indices, values);
-    if (betas.ndim() != 1)
-        throw std::invalid_argument("betas must be a 1D array");
-    int num_replicas = betas.shape(0);
-    int num_pairs = num_replicas - 1;
-    if (num_pairs < 1)
-        throw std::invalid_argument("Need at least 2 replicas for exchange stats");
-
-    const FloatT* h_ptr = h.data();
-    const int32_t* row_offsets_ptr = row_offsets.data();
-    const int32_t* col_indices_ptr = col_indices.data();
-    const FloatT* values_ptr = values.data();
-    const FloatT* betas_ptr = betas.data();
-
-    py::array_t<FloatT> acceptance(num_pairs);
-    FloatT* acceptance_ptr = acceptance.mutable_data();
-
-    {
-        py::gil_scoped_release release;
-        pt_exchange_stats_sparse_gpu<FloatT>(
-            h_ptr, row_offsets_ptr, col_indices_ptr, values_ptr, betas_ptr, n_spins, nnz,
-            num_replicas, num_sweeps, num_reads, exchange_interval,
-            static_cast<FloatT>(offset_delta), seed, acceptance_ptr);
-    }
-
-    return acceptance;
-}
-
-/**
- * @brief Python-callable wrapper for sparse exchange stats — dispatches by dtype
- */
 py::array pt_exchange_stats_sparse(py::array h, Int32Array row_offsets, Int32Array col_indices,
                                    py::array values, py::array betas, int num_sweeps, int num_reads,
                                    int exchange_interval, double offset_delta, int64_t seed) {
-    if (h.dtype().is(py::dtype::of<double>())) {
-        return pt_exchange_stats_sparse_typed<double>(h, row_offsets, col_indices, values, betas,
-                                                      num_sweeps, num_reads, exchange_interval,
-                                                      offset_delta, seed);
-    }
-    return pt_exchange_stats_sparse_typed<float>(h, row_offsets, col_indices, values, betas,
-                                                 num_sweeps, num_reads, exchange_interval,
-                                                 offset_delta, seed);
+    if (h.dtype().is(py::dtype::of<double>()))
+        return make_pt_sparse_model<double>(h, row_offsets, col_indices, values, true)
+            .exchange_stats(betas, num_sweeps, num_reads, exchange_interval, offset_delta, seed);
+    return make_pt_sparse_model<float>(h, row_offsets, col_indices, values, true)
+        .exchange_stats(betas, num_sweeps, num_reads, exchange_interval, offset_delta, seed);
+}
+
+/// Register one dtype of a PT model class.
+template <typename Handle>
+static void bind_pt_model(py::module_& m, const char* name, const char* doc) {
+    py::class_<Handle>(m, name, doc)
+        .def_property_readonly("n_spins", &Handle::n_spins)
+        .def("release", &Handle::release,
+             "Free the model's device memory; later calls on the model raise RuntimeError")
+        .def("sample", &Handle::sample,
+             "Run PT sampling on the resident model; returns (samples, energies)", py::arg("betas"),
+             py::arg("num_sweeps"), py::arg("num_reads"), py::arg("exchange_interval"),
+             py::arg("offset_delta"), py::arg("seed"))
+        .def("exchange_stats", &Handle::exchange_stats,
+             "Collect per-pair exchange acceptance rates on the resident model", py::arg("betas"),
+             py::arg("num_sweeps"), py::arg("num_reads"), py::arg("exchange_interval"),
+             py::arg("offset_delta"), py::arg("seed"));
 }
 
 }  // namespace digitalannealer
@@ -513,6 +540,24 @@ PYBIND11_MODULE(_core, m) {
           py::arg("h"), py::arg("row_offsets"), py::arg("col_indices"), py::arg("values"),
           py::arg("betas"), py::arg("num_sweeps"), py::arg("num_reads"),
           py::arg("exchange_interval"), py::arg("offset_delta"), py::arg("seed"));
+
+    digitalannealer::bind_pt_model<digitalannealer::PyPtDenseModel<float>>(
+        m, "PtDenseModelFloat32", "Dense PT model (float32) resident on the GPU");
+    digitalannealer::bind_pt_model<digitalannealer::PyPtDenseModel<double>>(
+        m, "PtDenseModelFloat64", "Dense PT model (float64) resident on the GPU");
+    digitalannealer::bind_pt_model<digitalannealer::PyPtSparseModel<float>>(
+        m, "PtSparseModelFloat32", "Sparse CSR PT model (float32) resident on the GPU");
+    digitalannealer::bind_pt_model<digitalannealer::PyPtSparseModel<double>>(
+        m, "PtSparseModelFloat64", "Sparse CSR PT model (float64) resident on the GPU");
+
+    m.def("pt_dense_model", &digitalannealer::pt_dense_model,
+          "Validate and upload a dense PT model (h, J) to the GPU for repeated runs", py::arg("h"),
+          py::arg("J"));
+
+    m.def("pt_sparse_model", &digitalannealer::pt_sparse_model,
+          "Validate and upload a sparse CSR PT model to the GPU for repeated runs", py::arg("h"),
+          py::arg("row_offsets"), py::arg("col_indices"), py::arg("values"),
+          py::arg("check_csr") = true);
 
     m.def(
         "check_vram_dense_da",
