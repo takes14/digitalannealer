@@ -1211,7 +1211,7 @@ class TestErrorCases:
         # 100,000 spins with dense J requires ~40 GB for J alone — exceeds any GPU.
         # check_vram_dense_da only estimates VRAM, no host allocation needed.
         with pytest.raises(RuntimeError, match=r"insufficient GPU memory"):
-            check_vram_dense_da(n_spins=100_000, n_replicas=1, num_sweeps=1000)
+            check_vram_dense_da(n_spins=100_000, num_reads=1, num_sweeps=1000)
 
     @pytest.mark.skipif(
         not CUDA_AVAILABLE, reason="CUDA backend not available - test requires GPU"
@@ -1227,7 +1227,7 @@ class TestErrorCases:
         # 1,000 spins with 100,000,000 reads:
         # - J ≈ 4 MB, spins ≈ 100 GB, delta_e ≈ 400 GB — far exceeds any GPU.
         with pytest.raises(RuntimeError, match=r"insufficient GPU memory"):
-            check_vram_dense_da(n_spins=1000, n_replicas=100_000_000, num_sweeps=10)
+            check_vram_dense_da(n_spins=1000, num_reads=100_000_000, num_sweeps=10)
 
     @pytest.mark.skipif(
         not CUDA_AVAILABLE, reason="CUDA backend not available - test requires GPU"
@@ -1281,9 +1281,7 @@ class TestErrorCases:
         # - J ≈ 4 MB, spins+delta_e ≈ 500 GB, schedule ≈ 2 MB
         # - Total far exceeds any GPU
         with pytest.raises(RuntimeError, match=r"insufficient GPU memory"):
-            check_vram_dense_da(
-                n_spins=1000, n_replicas=100_000_000, num_sweeps=500_000
-            )
+            check_vram_dense_da(n_spins=1000, num_reads=100_000_000, num_sweeps=500_000)
 
     @pytest.mark.skipif(
         not CUDA_AVAILABLE, reason="CUDA backend not available - test requires GPU"
